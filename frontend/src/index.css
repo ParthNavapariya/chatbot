@@ -1,0 +1,20 @@
+/* Reset default browser spacing and normalize element sizing. */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+/* Define global application styles. */
+body {
+  font-family: Arial, sans-serif;
+  background-color: #f8fafc;
+  color: #1e293b;
+}
+
+/* Keep form elements consistent with the application font. */
+button,
+input,
+textarea {
+  font: inherit;
+}
