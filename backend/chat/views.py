@@ -49,28 +49,34 @@ def _get_requirement_state(conversation: Conversation) -> dict:
     }
 
 
-def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, list[str]]:
+def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, list[str], list[str]]:
     """
     Deterministic backend readiness gate.
 
-    - Merges newly collected requirement fields into conversation.requirement_summary.
-    - Forces status='clarifying' whenever missing_fields is non-empty or clarification is needed.
-    - Transitions to status='ready' only when no essential fields are missing.
+    - Preserves previous requirement_summary when unresolved conflicts exist (no silent overwrite).
+    - Merges newly collected requirement fields when there are no conflicts.
+    - Forces status='clarifying' whenever conflicts or missing_fields is non-empty.
+    - Transitions to status='ready' only when no conflicts and no essential fields are missing.
     """
-    merged_summary = dict(conversation.requirement_summary or {})
-    for key, value in (result.collected_requirements or {}).items():
-        merged_summary[key] = value
-
+    conflicts = list(getattr(result, 'conflicts', None) or [])
     missing_fields = list(result.missing_fields or [])
     is_active_requirement = (
         result.is_requirement_request
         or conversation.requirement_status == Conversation.RequirementStatus.CLARIFYING
         or bool(result.needs_clarification)
         or bool(missing_fields)
+        or bool(conflicts)
     )
 
     if is_active_requirement:
-        if missing_fields or result.needs_clarification:
+        # Do not silently overwrite prior requirements while a contradiction is unresolved.
+        if not conflicts:
+            merged_summary = dict(conversation.requirement_summary or {})
+            for key, value in (result.collected_requirements or {}).items():
+                merged_summary[key] = value
+            conversation.requirement_summary = merged_summary
+
+        if conflicts or missing_fields or result.needs_clarification:
             conversation.requirement_status = Conversation.RequirementStatus.CLARIFYING
             conversation.missing_fields = missing_fields
             needs_clarification = True
@@ -80,7 +86,6 @@ def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, 
             conversation.missing_fields = []
             needs_clarification = False
             questions = []
-        conversation.requirement_summary = merged_summary
     else:
         needs_clarification = False
         questions = []
@@ -93,7 +98,7 @@ def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, 
             'updated_at',
         ]
     )
-    return needs_clarification, questions
+    return needs_clarification, questions, conflicts
 
 
 def _process_chat_message(
@@ -129,7 +134,7 @@ def _process_chat_message(
                 requirement_state=requirement_state,
             )
 
-            needs_clarification, questions = _apply_requirement_state(conversation, result)
+            needs_clarification, questions, conflicts = _apply_requirement_state(conversation, result)
 
             assistant_message = Message.objects.create(
                 conversation=conversation,
@@ -152,6 +157,7 @@ def _process_chat_message(
         'requirement_status': conversation.requirement_status,
         'requirement_summary': conversation.requirement_summary,
         'missing_fields': conversation.missing_fields,
+        'conflicts': conflicts,
         'needs_clarification': assistant_message.needs_clarification,
         'clarification_questions': assistant_message.clarification_questions,
         'user_message': MessageSerializer(user_message).data,
@@ -358,7 +364,7 @@ class ChatMessageStreamView(APIView):
                 history=history,
                 requirement_state=requirement_state,
             )
-            needs_clarification, questions = _apply_requirement_state(conversation, state_result)
+            needs_clarification, questions, conflicts = _apply_requirement_state(conversation, state_result)
 
             assistant_message = Message.objects.create(
                 conversation=conversation,
@@ -374,6 +380,7 @@ class ChatMessageStreamView(APIView):
                 'requirement_status': conversation.requirement_status,
                 'requirement_summary': conversation.requirement_summary,
                 'missing_fields': conversation.missing_fields,
+                'conflicts': conflicts,
                 'needs_clarification': assistant_message.needs_clarification,
                 'clarification_questions': assistant_message.clarification_questions,
                 'reply': MessageSerializer(assistant_message).data,

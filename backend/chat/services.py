@@ -23,26 +23,34 @@ CLARIFICATION_INSTRUCTIONS = """
 
 Requirement clarification rules:
 - Determine if the user is describing, requesting, or refining a project/product/feature requirement (set is_requirement_request=true). For greetings or general factual questions (unless already clarifying a requirement), set is_requirement_request=false.
-- Extract all known requirement details into collected_requirements as clean key-value pairs (e.g., project_type, target_users, features, tech_stack, timeline, budget, design_style). Include previously collected details and update/add any new details from the user's latest message.
+- Extract all explicitly stated requirement details into collected_requirements as clean key-value pairs (e.g., project_type, target_users, features, tech_stack, timeline, budget, design_style). Include previously collected details and update/add any new details that do NOT conflict with earlier statements.
+- Contradiction check (CRITICAL): Always compare the user's latest message against previously collected_requirements and earlier messages.
+  - If the new message contradicts an earlier requirement (for example: earlier "static site with NO backend/database/login", now "add login, database, admin dashboard"), do NOT silently overwrite the previous requirement.
+  - List each conflict briefly in conflicts.
+  - Set needs_clarification=true.
+  - Explicitly point out the contradiction in reply and ask the user which requirement they want to keep before updating or proceeding.
+- No assumptions rule (CRITICAL): Never make unapproved assumptions about tech stack, database, platform, budget, timeline, target users, or features. Only put details in collected_requirements that the user explicitly stated or approved. If recommending an option, ask for the user's approval instead of assuming it.
 - List any still-missing essential details in missing_fields (e.g., ["target_users", "core_features"]).
-- If essential details are missing:
+- If essential details are missing OR conflicts is non-empty:
   - set needs_clarification=true
-  - put 2 to 4 short specific follow-up questions in clarification_questions
+  - put 1 to 4 short specific follow-up/confirmation questions in clarification_questions
   - write a friendly reply asking those questions (do NOT jump ahead to a final implementation plan yet).
-- If all essential details are present (missing_fields is empty):
+- If all essential details are present (missing_fields is empty) AND conflicts is empty:
   - set needs_clarification=false
   - set clarification_questions=[]
   - provide the complete final answer in reply based on the collected requirements.
-- Never re-ask details that are already present in collected_requirements or earlier messages.
+- Never re-ask details that are already present in collected_requirements or earlier messages (unless confirming a contradiction).
 """
 
 STREAMING_CLARIFICATION_INSTRUCTIONS = """
 
-If the user's request is a project/feature requirement with missing essential details
-(and earlier messages do not already provide them), ask 2 to 4 short numbered
-clarification questions before giving a full plan. Once sufficient details are
-collected, answer based on all gathered requirements. For greetings or general
-factual questions, answer directly and briefly.
+Requirement clarification rules:
+- If the user's request is a project/feature requirement with missing essential details (and earlier messages do not already provide them), ask 2 to 4 short numbered clarification questions before giving a full plan.
+- If the user's latest message contradicts an earlier requirement (e.g., earlier "no backend/database/login", now "add login/database"), STOP and explicitly point out the conflict and ask the user to confirm which one to keep before proceeding. Do NOT silently assume the new requirement overrides the old one.
+- Never make unapproved assumptions about tech stack, database, platform, budget, timeline, or features — only use what the user explicitly stated or approved, and ask for approval before choosing defaults.
+- Never re-ask details already answered by the user (unless confirming a contradiction).
+- Once sufficient details are collected with no unresolved conflicts, give the answer based on all gathered requirements.
+- For greetings or general factual questions, answer directly and briefly.
 """
 
 STATE_ANALYSIS_INSTRUCTIONS = """
@@ -50,12 +58,15 @@ Analyze the latest user message and assistant reply along with the current
 requirement state. Return structured JSON capturing:
 - is_requirement_request: true if this conversation turn is about building, planning,
   or refining a project/feature requirement; false for greetings or general Q&A.
+- conflicts: list any contradictions between the latest user message and earlier
+  collected_requirements or messages (empty list [] if none). Do NOT silently overwrite
+  conflicting requirements until confirmed by the user.
 - collected_requirements: updated key-value dictionary merging previous requirements
-  with any new or updated details from the user's message.
+  with ONLY explicitly stated, non-conflicting details (never assume unapproved defaults).
 - missing_fields: essential requirement details that are still missing or unclear.
   Return [] if sufficient info has been collected.
-- needs_clarification: true if the assistant asked follow-up clarification questions
-  or essential details are still missing; false otherwise.
+- needs_clarification: true if the assistant asked follow-up/conflict questions,
+  conflicts is non-empty, or essential details are still missing; false otherwise.
 - clarification_questions: exact concise questions asked when needs_clarification
   is true; [] otherwise.
 """
@@ -74,28 +85,33 @@ class ClarificationOutput(BaseModel):
         default=False,
         description='True when the user is giving or updating a project/feature requirement.',
     )
+    conflicts: list[str] = Field(
+        default_factory=list,
+        description='Any contradictions between the new message and prior requirements. Empty if none.',
+    )
     collected_requirements: dict[str, Any] = Field(
         default_factory=dict,
-        description='All known requirement details collected so far as key-value pairs.',
+        description='Explicitly stated, non-conflicting requirement details collected so far (never assume unapproved defaults).',
     )
     missing_fields: list[str] = Field(
         default_factory=list,
         description='Essential details still missing or unclear. Empty when ready.',
     )
     needs_clarification: bool = Field(
-        description='True if essential info is missing; otherwise False.'
+        description='True if essential info is missing or conflicts exist; otherwise False.'
     )
     reply: str = Field(
-        description='Clarification prompt if needed, or the complete final answer.'
+        description='Conflict/clarification prompt if needed, or the complete final answer.'
     )
     clarification_questions: list[str] = Field(
         default_factory=list,
-        description='2 to 4 short questions when needs_clarification is True.',
+        description='1 to 4 short questions when needs_clarification is True.',
     )
 
 
 class RequirementStateOutput(BaseModel):
     is_requirement_request: bool = Field(default=False)
+    conflicts: list[str] = Field(default_factory=list)
     collected_requirements: dict[str, Any] = Field(default_factory=dict)
     missing_fields: list[str] = Field(default_factory=list)
     needs_clarification: bool = Field(default=False)
@@ -108,6 +124,7 @@ class ChatReplyResult:
     needs_clarification: bool = False
     clarification_questions: list[str] = field(default_factory=list)
     is_requirement_request: bool = False
+    conflicts: list[str] = field(default_factory=list)
     collected_requirements: dict[str, Any] = field(default_factory=dict)
     missing_fields: list[str] = field(default_factory=list)
 
@@ -281,15 +298,17 @@ def _call_gemini(user_message, history=None, use_clarification=True, requirement
     if not reply_text:
         raise AIServiceError('Gemini returned an empty reply.')
 
+    conflicts = _clean_string_list(parsed.conflicts)
     missing_fields = _clean_string_list(parsed.missing_fields)
     questions = _clean_string_list(parsed.clarification_questions)
-    needs_clarification = bool(parsed.needs_clarification or missing_fields)
+    needs_clarification = bool(parsed.needs_clarification or missing_fields or conflicts)
 
     return ChatReplyResult(
         reply=reply_text,
         needs_clarification=needs_clarification,
         clarification_questions=questions if needs_clarification else [],
         is_requirement_request=bool(parsed.is_requirement_request),
+        conflicts=conflicts,
         collected_requirements=_clean_dict(parsed.collected_requirements),
         missing_fields=missing_fields,
     )
@@ -409,15 +428,17 @@ def analyze_requirement_state(user_message, assistant_reply, history=None, requi
         # Non-blocking fallback: never fail a completed stream just because state extraction failed.
         return ChatReplyResult(reply=assistant_reply)
 
+    conflicts = _clean_string_list(parsed.conflicts)
     missing_fields = _clean_string_list(parsed.missing_fields)
     questions = _clean_string_list(parsed.clarification_questions)
-    needs_clarification = bool(parsed.needs_clarification or missing_fields)
+    needs_clarification = bool(parsed.needs_clarification or missing_fields or conflicts)
 
     return ChatReplyResult(
         reply=assistant_reply,
         needs_clarification=needs_clarification,
         clarification_questions=questions if needs_clarification else [],
         is_requirement_request=bool(parsed.is_requirement_request),
+        conflicts=conflicts,
         collected_requirements=_clean_dict(parsed.collected_requirements),
         missing_fields=missing_fields,
     )
