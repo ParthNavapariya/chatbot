@@ -13,7 +13,7 @@ const ACTIVE_CONVERSATION_KEY = 'chatbot_active_conversation_id';
 const WELCOME_MESSAGE = {
   id: 'welcome',
   role: 'assistant',
-  content: 'Hello! Describe your project or ask a question to get started.',
+  content: 'Hello! How can I help you today?',
   needs_clarification: false,
   clarification_questions: [],
 };
