@@ -41,11 +41,25 @@ def _get_recent_history(conversation: Conversation) -> list[dict[str, str]]:
 
 
 def _get_requirement_state(conversation: Conversation) -> dict:
-    """Return current conversation requirement state for prompting the AI."""
+    """Return current requirement state, pending conflicts, and last asked questions."""
+    last_assistant = (
+        conversation.messages
+        .filter(role=Message.Role.ASSISTANT)
+        .order_by('-created_at', '-id')
+        .only('needs_clarification', 'clarification_questions')
+        .first()
+    )
+    last_questions = (
+        list(last_assistant.clarification_questions or [])
+        if last_assistant and last_assistant.needs_clarification
+        else []
+    )
     return {
         'requirement_status': conversation.requirement_status,
         'requirement_summary': conversation.requirement_summary or {},
         'missing_fields': conversation.missing_fields or [],
+        'pending_conflicts': conversation.pending_conflicts or [],
+        'last_clarification_questions': last_questions,
     }
 
 
@@ -54,7 +68,9 @@ def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, 
     Deterministic backend readiness gate.
 
     - Preserves previous requirement_summary when unresolved conflicts exist (no silent overwrite).
-    - Merges newly collected requirement fields when there are no conflicts.
+    - When conflicts are resolved, merges updates onto previously confirmed requirement_summary
+      so unchanged requirements stay intact and only changed keys update.
+    - Persists pending_conflicts on Conversation so the next turn retains full conflict context.
     - Forces status='clarifying' whenever conflicts or missing_fields is non-empty.
     - Transitions to status='ready' only when no conflicts and no essential fields are missing.
     """
@@ -66,15 +82,19 @@ def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, 
         or bool(result.needs_clarification)
         or bool(missing_fields)
         or bool(conflicts)
+        or bool(conversation.pending_conflicts)
     )
 
     if is_active_requirement:
-        # Do not silently overwrite prior requirements while a contradiction is unresolved.
+        # Preserve prior confirmed requirements while a contradiction is unresolved.
         if not conflicts:
             merged_summary = dict(conversation.requirement_summary or {})
             for key, value in (result.collected_requirements or {}).items():
                 merged_summary[key] = value
             conversation.requirement_summary = merged_summary
+            conversation.pending_conflicts = []
+        else:
+            conversation.pending_conflicts = conflicts
 
         if conflicts or missing_fields or result.needs_clarification:
             conversation.requirement_status = Conversation.RequirementStatus.CLARIFYING
@@ -84,17 +104,20 @@ def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, 
         else:
             conversation.requirement_status = Conversation.RequirementStatus.READY
             conversation.missing_fields = []
+            conversation.pending_conflicts = []
             needs_clarification = False
             questions = []
     else:
         needs_clarification = False
         questions = []
+        conflicts = []
 
     conversation.save(
         update_fields=[
             'requirement_status',
             'requirement_summary',
             'missing_fields',
+            'pending_conflicts',
             'updated_at',
         ]
     )

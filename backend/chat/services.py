@@ -22,14 +22,21 @@ from pydantic import BaseModel, Field, ValidationError
 CLARIFICATION_INSTRUCTIONS = """
 
 Requirement clarification rules:
-- Determine if the user is describing, requesting, or refining a project/product/feature requirement (set is_requirement_request=true). For greetings or general factual questions (unless already clarifying a requirement), set is_requirement_request=false.
-- Extract all explicitly stated requirement details into collected_requirements as clean key-value pairs (e.g., project_type, target_users, features, tech_stack, timeline, budget, design_style). Include previously collected details and update/add any new details that do NOT conflict with earlier statements.
-- Contradiction check (CRITICAL): Always compare the user's latest message against previously collected_requirements and earlier messages.
-  - If the new message contradicts an earlier requirement (for example: earlier "static site with NO backend/database/login", now "add login, database, admin dashboard"), do NOT silently overwrite the previous requirement.
-  - List each conflict briefly in conflicts.
+- Determine if the user is describing, requesting, confirming, or refining a project/product/feature requirement (set is_requirement_request=true). For greetings or general factual questions (unless already clarifying a requirement), set is_requirement_request=false.
+- Extract all explicitly stated or confirmed requirement details into collected_requirements as clean key-value pairs (e.g., project_type, target_users, features, tech_stack, timeline, budget, design_style). Always preserve previously confirmed requirements from collected_requirements and ONLY update the keys the user actually changed or confirmed.
+- Short contextual replies & numbered options (CRITICAL):
+  - Always interpret short replies such as "yes", "no", "ok", "sure", "option 1", "option 2", "1", "2", "the first one", "the second one", "keep the old one", "switch to the new one" using the IMMEDIATELY preceding assistant message, last_clarification_questions, and pending_conflicts.
+  - If the previous assistant message asked whether to keep Option 1 (current requirement) or change to Option 2 (new option), and the user replies "yes", "yeah", "ok", or "confirm" (with no contradiction), interpret it as confirming Option 1 when that is the clear intended meaning.
+  - If the user replies "no" to a proposed change (e.g., "Should I change X to Y?"), keep the previous requirement unchanged.
+  - If the user replies "option 1" / "1" / "the first one", apply Option 1. If "option 2" / "2" / "the second one", apply Option 2.
+  - Once the user resolves a conflict or answers a question with a clear reply, clear that item from conflicts and missing_fields immediately, update ONLY the changed requirement(s), preserve all other confirmed requirements, and DO NOT ask the same question again.
+  - Ask again ONLY if the user's reply is genuinely ambiguous (for example: "yes" to a neutral "Which do you prefer: A or B?" question that has no clear default or keep/change framing).
+- Contradiction check (CRITICAL): Compare the user's latest message against previously collected_requirements and earlier messages.
+  - If the new message introduces a NEW contradiction not yet resolved (for example: earlier "static site with NO backend/database/login", now "add login, database, admin dashboard"), do NOT silently overwrite the previous requirement.
+  - List each unresolved conflict briefly in conflicts.
+  - Present clear numbered options (Option 1: keep previous requirement, Option 2: switch to new requirement) and ask the user to confirm.
   - Set needs_clarification=true.
-  - Explicitly point out the contradiction in reply and ask the user which requirement they want to keep before updating or proceeding.
-- No assumptions rule (CRITICAL): Never make unapproved assumptions about tech stack, database, platform, budget, timeline, target users, or features. Only put details in collected_requirements that the user explicitly stated or approved. If recommending an option, ask for the user's approval instead of assuming it.
+- No assumptions rule (CRITICAL): Never make unapproved assumptions about tech stack, database, platform, budget, timeline, target users, or features. Only put details in collected_requirements that the user explicitly stated or confirmed. If recommending an option, ask for approval instead of assuming it.
 - List any still-missing essential details in missing_fields (e.g., ["target_users", "core_features"]).
 - If essential details are missing OR conflicts is non-empty:
   - set needs_clarification=true
@@ -38,31 +45,46 @@ Requirement clarification rules:
 - If all essential details are present (missing_fields is empty) AND conflicts is empty:
   - set needs_clarification=false
   - set clarification_questions=[]
-  - provide the complete final answer in reply based on the collected requirements.
-- Never re-ask details that are already present in collected_requirements or earlier messages (unless confirming a contradiction).
+  - provide the complete final answer in reply based on ALL confirmed requirements.
+- Never re-ask details that are already present in collected_requirements or already answered by the user (unless resolving a genuinely ambiguous reply or a new contradiction).
 """
 
 STREAMING_CLARIFICATION_INSTRUCTIONS = """
 
 Requirement clarification rules:
+- Short replies & numbered options (CRITICAL): Always interpret short replies such as "yes", "no", "ok", "option 1", "option 2", "1", "2", "the first one", "the second one", "keep the old one", or "switch to the new one" using the immediately preceding assistant question and pending conflicts.
+  - If you just asked whether to keep Option 1 or switch to Option 2 and the user says "yes", treat it as confirming Option 1 when that is the clear intended meaning.
+  - If the user picks an option ("option 1", "the first one", "option 2", etc.), accept it immediately, preserve all previously confirmed requirements, update ONLY the changed requirement, and move forward — DO NOT ask the same question again.
+  - Ask again ONLY if the user's reply is genuinely ambiguous (e.g., "yes" to an open "A or B?" question with no default/keep-Option-1 framing).
 - If the user's request is a project/feature requirement with missing essential details (and earlier messages do not already provide them), ask 2 to 4 short numbered clarification questions before giving a full plan.
-- If the user's latest message contradicts an earlier requirement (e.g., earlier "no backend/database/login", now "add login/database"), STOP and explicitly point out the conflict and ask the user to confirm which one to keep before proceeding. Do NOT silently assume the new requirement overrides the old one.
-- Never make unapproved assumptions about tech stack, database, platform, budget, timeline, or features — only use what the user explicitly stated or approved, and ask for approval before choosing defaults.
-- Never re-ask details already answered by the user (unless confirming a contradiction).
-- Once sufficient details are collected with no unresolved conflicts, give the answer based on all gathered requirements.
+- If the user's latest message introduces a NEW contradiction against an earlier confirmed requirement (e.g., earlier "no backend/database/login", now "add login/database"), STOP, explicitly point out the conflict with numbered options (Option 1: keep previous, Option 2: update to new), and ask for confirmation before proceeding.
+- Never make unapproved assumptions about tech stack, database, platform, budget, timeline, or features — only use what the user explicitly stated or confirmed, and ask for approval before choosing defaults.
+- Never re-ask details already answered or confirmed by the user.
+- Once sufficient details are collected with no unresolved conflicts, give the answer based on all confirmed requirements.
 - For greetings or general factual questions, answer directly and briefly.
 """
 
 STATE_ANALYSIS_INSTRUCTIONS = """
 Analyze the latest user message and assistant reply along with the current
-requirement state. Return structured JSON capturing:
+requirement state (including last_clarification_questions and pending_conflicts).
+Return structured JSON capturing:
 - is_requirement_request: true if this conversation turn is about building, planning,
-  or refining a project/feature requirement; false for greetings or general Q&A.
-- conflicts: list any contradictions between the latest user message and earlier
-  collected_requirements or messages (empty list [] if none). Do NOT silently overwrite
-  conflicting requirements until confirmed by the user.
-- collected_requirements: updated key-value dictionary merging previous requirements
-  with ONLY explicitly stated, non-conflicting details (never assume unapproved defaults).
+  confirming, or refining a project/feature requirement; false for greetings or general Q&A.
+- Short reply resolution (CRITICAL): Interpret short replies like "yes", "no", "option 1",
+  "option 2", "1", "2", "the first one", "the second one" against last_clarification_questions,
+  pending_conflicts, and the immediately preceding assistant message.
+  - If the previous assistant message asked whether to keep Option 1 or change to Option 2
+    and the user replied "yes", treat it as confirming Option 1 (clear that conflict from conflicts).
+  - If the user chose Option 2 / switching to the new requirement, clear that conflict from
+    conflicts and update ONLY the changed key(s) in collected_requirements while preserving
+    all other previously confirmed requirements.
+  - Leave conflicts populated ONLY if the conflict is still genuinely unresolved or ambiguous.
+- conflicts: list ONLY still-unresolved contradictions between requirements (empty list []
+  once the user confirms or chooses an option). Do NOT silently overwrite conflicting
+  requirements until confirmed by the user.
+- collected_requirements: updated key-value dictionary preserving all previously confirmed
+  requirements and applying ONLY explicitly stated or confirmed updates (never assume
+  unapproved defaults).
 - missing_fields: essential requirement details that are still missing or unclear.
   Return [] if sufficient info has been collected.
 - needs_clarification: true if the assistant asked follow-up/conflict questions,
@@ -152,23 +174,31 @@ def _get_gemini_client():
 
 
 def _format_requirement_state_context(requirement_state=None):
-    """Build a short context block describing the current conversation's requirement state."""
+    """Build a context block describing current requirements, conflicts, and pending questions."""
     if not requirement_state:
         return ''
 
     status = requirement_state.get('requirement_status', 'idle')
     summary = requirement_state.get('requirement_summary') or {}
     missing = requirement_state.get('missing_fields') or []
+    pending_conflicts = requirement_state.get('pending_conflicts') or []
+    last_questions = requirement_state.get('last_clarification_questions') or []
 
-    if status == 'idle' and not summary and not missing:
+    if status == 'idle' and not summary and not missing and not pending_conflicts and not last_questions:
         return ''
 
-    return (
-        '\n\nCurrent tracked requirement state:\n'
-        f'- status: {status}\n'
-        f'- collected_requirements: {json.dumps(summary, ensure_ascii=False)}\n'
-        f'- missing_fields: {json.dumps(missing, ensure_ascii=False)}'
-    )
+    lines = [
+        '\n\nCurrent tracked requirement state:',
+        f'- status: {status}',
+        f'- collected_requirements: {json.dumps(summary, ensure_ascii=False)}',
+        f'- missing_fields: {json.dumps(missing, ensure_ascii=False)}',
+        f'- pending_conflicts: {json.dumps(pending_conflicts, ensure_ascii=False)}',
+    ]
+    if last_questions:
+        lines.append(
+            f'- last_clarification_questions: {json.dumps(last_questions, ensure_ascii=False)}'
+        )
+    return '\n'.join(lines)
 
 
 def _format_history_for_gemini(user_message, history=None):
