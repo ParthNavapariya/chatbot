@@ -13,8 +13,7 @@ chatbot/
 │   ├── services.py         # Placeholder LLM reply generator
 │   ├── views.py            # Health check, Conversation CRUD, Chat endpoint
 │   ├── urls.py             # /api/chat/ routes
-│   ├── admin.py            # Django admin configuration
-│   └── tests.py            # API tests
+│   └── admin.py            # Default Django admin stub
 ├── .env.example            # Environment variables template
 ├── .gitignore
 ├── manage.py

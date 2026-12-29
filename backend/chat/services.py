@@ -1,72 +1,61 @@
 """
-LLM / Chatbot reply service layer.
+AI reply service for the chatbot.
 
-Supports:
-- 'gemini': Google Gemini API via the official `google-genai` SDK (Interactions API),
-            with client reuse, real-time streaming, and optional structured clarification.
-- 'echo':   Offline placeholder responder for local testing without an API key.
+Supported providers (set AI_PROVIDER in .env):
+- "gemini": Google Gemini API (official google-genai SDK)
+- "echo":   Simple offline reply for testing without an API key
 """
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from django.conf import settings
 from google import genai
 from pydantic import BaseModel, Field, ValidationError
 
-CLARIFICATION_SYSTEM_ADDON = (
-    '\n\nClarification workflow instructions:\n'
-    '- Check whether the user request is missing essential details or is ambiguous.\n'
-    '- If essential information is missing and the conversation history does not already provide it, '
-    'set needs_clarification=true, ask 2 to 4 brief, specific questions in clarification_questions, '
-    'and put a friendly prompt containing those questions in reply.\n'
-    '- If the user already has enough detail (either in the current message or from prior turns in '
-    'the conversation), set needs_clarification=false, set clarification_questions=[], and provide '
-    'the complete, helpful final answer in reply.\n'
-    '- Never ask clarification questions for simple greetings, factual questions, or clear requests.'
-)
 
-STREAMING_CLARIFICATION_ADDON = (
-    '\n\nIf the user request is vague or missing essential details (and prior messages do not '
-    'already provide them), ask 2 to 4 brief, numbered clarification questions before giving a '
-    'full plan. For greetings, factual questions, or clear requests, answer directly and concisely.'
-)
+# ---------------------------------------------------------------------------
+# Prompt instructions
+# ---------------------------------------------------------------------------
 
-_cached_clients: dict[str, genai.Client] = {}
+CLARIFICATION_INSTRUCTIONS = """
+
+Clarification rules:
+- Check if the user's request is missing important details or is unclear.
+- If details are missing (and not already in the conversation history),
+  set needs_clarification=true, list 2 to 4 short specific questions in
+  clarification_questions, and write a friendly reply containing them.
+- If the request is already clear (or answered in earlier messages),
+  set needs_clarification=false, clarification_questions=[], and give
+  the complete final answer in reply.
+- Do not ask clarification questions for greetings, factual questions, or clear requests.
+"""
+
+STREAMING_CLARIFICATION_INSTRUCTIONS = """
+
+If the user's request is vague or missing essential details (and earlier messages
+do not provide them), ask 2 to 4 short numbered clarification questions first.
+For greetings, factual questions, or clear requests, answer directly and briefly.
+"""
 
 
-def _get_gemini_client(api_key: str) -> genai.Client:
-    """Reuse a single genai.Client per API key to avoid repeated TLS handshakes."""
-    client = _cached_clients.get(api_key)
-    if client is None:
-        client = genai.Client(api_key=api_key)
-        _cached_clients[api_key] = client
-    return client
-
+# ---------------------------------------------------------------------------
+# Errors and response models
+# ---------------------------------------------------------------------------
 
 class AIServiceError(Exception):
-    """Raised when the configured AI provider fails to produce a reply."""
+    """Raised when the AI provider fails, times out, or is not configured."""
 
 
 class ClarificationOutput(BaseModel):
     needs_clarification: bool = Field(
-        description=(
-            'True when essential information is missing or ambiguous and must be '
-            'clarified before providing an accurate final response.'
-        )
+        description='True if essential info is missing; otherwise False.'
     )
     reply: str = Field(
-        description=(
-            'Friendly message asking the clarification questions when needs_clarification '
-            'is true; otherwise the complete final response.'
-        )
+        description='Clarification prompt if needed, or the complete final answer.'
     )
     clarification_questions: list[str] = Field(
         default_factory=list,
-        description=(
-            '2 to 4 concise, specific clarification questions when needs_clarification is true. '
-            'Empty list when false.'
-        ),
+        description='2 to 4 short questions when needs_clarification is True.',
     )
 
 
@@ -77,19 +66,44 @@ class ChatReplyResult:
     clarification_questions: list[str] = field(default_factory=list)
 
 
-def _build_gemini_input(user_message: str, history: list[dict[str, str]] | None = None):
-    """Build Interactions API input from prior conversation messages and latest user text."""
-    steps: list[dict] = []
-    for item in history or []:
-        role = item.get('role')
-        content = (item.get('content') or '').strip()
+# ---------------------------------------------------------------------------
+# Gemini client and request helpers
+# ---------------------------------------------------------------------------
+
+# Cache one client per API key to avoid reopening connections on every message.
+_cached_clients = {}
+
+
+def _get_gemini_client():
+    api_key = settings.GEMINI_API_KEY.strip()
+    if not api_key:
+        raise AIServiceError(
+            'GEMINI_API_KEY is missing in .env '
+            '(or set AI_PROVIDER=echo for offline testing).'
+        )
+
+    if api_key not in _cached_clients:
+        _cached_clients[api_key] = genai.Client(api_key=api_key)
+
+    return _cached_clients[api_key]
+
+
+def _format_history_for_gemini(user_message, history=None):
+    """Convert saved messages into the step format Gemini expects."""
+    steps = []
+
+    for msg in history or []:
+        role = msg.get('role')
+        content = (msg.get('content') or '').strip()
         if not content:
             continue
+
         if role == 'user':
             steps.append({'type': 'user_input', 'content': [{'type': 'text', 'text': content}]})
         elif role == 'assistant':
             steps.append({'type': 'model_output', 'content': [{'type': 'text', 'text': content}]})
 
+    # For a single message with no history, send plain text directly.
     if not steps:
         return user_message
 
@@ -97,22 +111,11 @@ def _build_gemini_input(user_message: str, history: list[dict[str, str]] | None 
     return steps
 
 
-def _generate_gemini_reply(
-    user_message: str,
-    history: list[dict[str, str]] | None = None,
-    use_clarification: bool = True,
-) -> ChatReplyResult:
-    api_key = settings.GEMINI_API_KEY.strip()
-    if not api_key:
-        raise AIServiceError(
-            'GEMINI_API_KEY is not configured. Add it to your .env file '
-            '(or set AI_PROVIDER=echo for offline testing).'
-        )
-
-    client = _get_gemini_client(api_key)
-    request_kwargs: dict = {
+def _build_gemini_request(user_message, history=None, stream=False, use_clarification=False):
+    """Prepare keyword arguments for client.interactions.create()."""
+    request = {
         'model': settings.AI_MODEL or 'gemini-3.5-flash-lite',
-        'input': _build_gemini_input(user_message=user_message, history=history),
+        'input': _format_history_for_gemini(user_message, history),
         'generation_config': {
             'max_output_tokens': settings.AI_MAX_OUTPUT_TOKENS,
         },
@@ -120,24 +123,51 @@ def _generate_gemini_reply(
     }
 
     system_prompt = (settings.AI_SYSTEM_PROMPT or '').strip()
-    if use_clarification:
-        request_kwargs['system_instruction'] = f'{system_prompt}{CLARIFICATION_SYSTEM_ADDON}'.strip()
-        request_kwargs['response_format'] = {
+
+    if stream:
+        request['stream'] = True
+        if getattr(settings, 'AI_CLARIFICATION_ENABLED', True):
+            system_prompt = f'{system_prompt}{STREAMING_CLARIFICATION_INSTRUCTIONS}'.strip()
+    elif use_clarification:
+        system_prompt = f'{system_prompt}{CLARIFICATION_INSTRUCTIONS}'.strip()
+        request['response_format'] = {
             'type': 'text',
             'mime_type': 'application/json',
             'schema': ClarificationOutput.model_json_schema(),
         }
-    elif system_prompt:
-        request_kwargs['system_instruction'] = system_prompt
+
+    if system_prompt:
+        request['system_instruction'] = system_prompt
+
+    return request
+
+
+def _echo_text(user_message, history=None):
+    turn_count = len(history or [])
+    return f'[Template:echo] Received: "{user_message}" (history messages: {turn_count})'
+
+
+# ---------------------------------------------------------------------------
+# Internal Gemini calls
+# ---------------------------------------------------------------------------
+
+def _call_gemini(user_message, history=None, use_clarification=True):
+    client = _get_gemini_client()
+    request = _build_gemini_request(
+        user_message,
+        history=history,
+        stream=False,
+        use_clarification=use_clarification,
+    )
 
     try:
-        interaction = client.interactions.create(**request_kwargs)
+        interaction = client.interactions.create(**request)
     except Exception as exc:
         raise AIServiceError(f'Gemini API request failed: {exc}') from exc
 
     if use_clarification and getattr(interaction, 'status', None) == 'incomplete':
         raise AIServiceError(
-            'Gemini response was truncated before completing JSON output. '
+            'Gemini response was cut off before finishing JSON output. '
             'Increase AI_MAX_OUTPUT_TOKENS in .env and try again.'
         )
 
@@ -151,13 +181,13 @@ def _generate_gemini_reply(
     try:
         parsed = ClarificationOutput.model_validate_json(raw_text)
     except ValidationError as exc:
-        raise AIServiceError(f'Gemini API returned invalid structured response: {exc}') from exc
+        raise AIServiceError(f'Gemini returned invalid JSON: {exc}') from exc
 
     reply_text = parsed.reply.strip()
-    questions = [q.strip() for q in parsed.clarification_questions if q.strip()]
     if not reply_text:
-        raise AIServiceError('Gemini API returned an empty reply field.')
+        raise AIServiceError('Gemini returned an empty reply.')
 
+    questions = [q.strip() for q in parsed.clarification_questions if q.strip()]
     return ChatReplyResult(
         reply=reply_text,
         needs_clarification=parsed.needs_clarification,
@@ -165,112 +195,70 @@ def _generate_gemini_reply(
     )
 
 
-def _stream_gemini_chunks(
-    user_message: str,
-    history: list[dict[str, str]] | None = None,
-) -> Iterator[str]:
-    api_key = settings.GEMINI_API_KEY.strip()
-    if not api_key:
-        raise AIServiceError(
-            'GEMINI_API_KEY is not configured. Add it to your .env file '
-            '(or set AI_PROVIDER=echo for offline testing).'
-        )
-
-    client = _get_gemini_client(api_key)
-    request_kwargs: dict = {
-        'model': settings.AI_MODEL or 'gemini-3.5-flash-lite',
-        'input': _build_gemini_input(user_message=user_message, history=history),
-        'generation_config': {
-            'max_output_tokens': settings.AI_MAX_OUTPUT_TOKENS,
-        },
-        'timeout': int(getattr(settings, 'AI_REQUEST_TIMEOUT_SECONDS', 30)),
-        'stream': True,
-    }
-
-    system_prompt = (settings.AI_SYSTEM_PROMPT or '').strip()
-    if getattr(settings, 'AI_CLARIFICATION_ENABLED', True):
-        request_kwargs['system_instruction'] = (
-            f'{system_prompt}{STREAMING_CLARIFICATION_ADDON}'.strip()
-        )
-    elif system_prompt:
-        request_kwargs['system_instruction'] = system_prompt
+def _stream_gemini(user_message, history=None):
+    client = _get_gemini_client()
+    request = _build_gemini_request(user_message, history=history, stream=True)
 
     try:
-        stream = client.interactions.create(**request_kwargs)
-        yielded_any = False
+        stream = client.interactions.create(**request)
+        got_text = False
+
         for event in stream:
-            if getattr(event, 'event_type', None) == 'step.delta':
-                delta = getattr(event, 'delta', None)
-                if getattr(delta, 'type', None) == 'text':
-                    text = getattr(delta, 'text', '') or ''
-                    if text:
-                        yielded_any = True
-                        yield text
+            if getattr(event, 'event_type', None) != 'step.delta':
+                continue
+
+            delta = getattr(event, 'delta', None)
+            if getattr(delta, 'type', None) != 'text':
+                continue
+
+            text = getattr(delta, 'text', '') or ''
+            if text:
+                got_text = True
+                yield text
     except AIServiceError:
         raise
     except Exception as exc:
-        raise AIServiceError(f'Gemini API streaming request failed: {exc}') from exc
+        raise AIServiceError(f'Gemini streaming failed: {exc}') from exc
 
-    if not yielded_any:
-        raise AIServiceError('Gemini API returned an empty stream.')
-
-
-def stream_chat_chunks(
-    user_message: str,
-    history: list[dict[str, str]] | None = None,
-) -> Iterator[str]:
-    """Yield reply text chunks incrementally for SSE streaming."""
-    provider = settings.AI_PROVIDER.lower().strip()
-
-    if provider == 'gemini':
-        yield from _stream_gemini_chunks(user_message=user_message, history=history)
-        return
-
-    if provider == 'echo':
-        turn_count = len(history or [])
-        text = (
-            f'[Template:{provider}] Received your message: "{user_message}" '
-            f'(history messages: {turn_count})'
-        )
-        words = text.split(' ')
-        for idx, word in enumerate(words):
-            yield word if idx == len(words) - 1 else f'{word} '
-        return
-
-    raise AIServiceError(
-        f'Unsupported AI_PROVIDER "{provider}". Use "gemini" or "echo".'
-    )
+    if not got_text:
+        raise AIServiceError('Gemini returned an empty stream.')
 
 
-def generate_chat_result(
-    user_message: str,
-    history: list[dict[str, str]] | None = None,
-) -> ChatReplyResult:
-    """Return a structured reply (including optional clarification questions)."""
+# ---------------------------------------------------------------------------
+# Public functions used by views.py
+# ---------------------------------------------------------------------------
+
+def generate_chat_result(user_message, history=None):
+    """Return a ChatReplyResult (reply + optional clarification questions)."""
     provider = settings.AI_PROVIDER.lower().strip()
 
     if provider == 'gemini':
         use_clarification = bool(getattr(settings, 'AI_CLARIFICATION_ENABLED', True))
-        return _generate_gemini_reply(
-            user_message=user_message,
-            history=history,
-            use_clarification=use_clarification,
-        )
+        return _call_gemini(user_message, history, use_clarification=use_clarification)
 
     if provider == 'echo':
-        turn_count = len(history or [])
-        return ChatReplyResult(
-            reply=(
-                f'[Template:{provider}] Received your message: "{user_message}" '
-                f'(history messages: {turn_count})'
-            )
-        )
+        return ChatReplyResult(reply=_echo_text(user_message, history))
 
-    raise AIServiceError(
-        f'Unsupported AI_PROVIDER "{provider}". Use "gemini" or "echo".'
-    )
+    raise AIServiceError(f'Unsupported AI_PROVIDER "{provider}". Use "gemini" or "echo".')
 
 
-def generate_reply(user_message: str, history: list[dict[str, str]] | None = None) -> str:
-    """Return only the assistant reply text for the given message and history."""
-    return generate_chat_result(user_message=user_message, history=history).reply
+def generate_reply(user_message, history=None):
+    """Return only the reply text string."""
+    return generate_chat_result(user_message, history).reply
+
+
+def stream_chat_chunks(user_message, history=None):
+    """Yield reply text chunks one by one for real-time SSE streaming."""
+    provider = settings.AI_PROVIDER.lower().strip()
+
+    if provider == 'gemini':
+        yield from _stream_gemini(user_message, history)
+        return
+
+    if provider == 'echo':
+        words = _echo_text(user_message, history).split(' ')
+        for index, word in enumerate(words):
+            yield word if index == len(words) - 1 else f'{word} '
+        return
+
+    raise AIServiceError(f'Unsupported AI_PROVIDER "{provider}". Use "gemini" or "echo".')

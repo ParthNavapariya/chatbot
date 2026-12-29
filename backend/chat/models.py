@@ -1,9 +1,9 @@
 import uuid
-
 from django.conf import settings
 from django.db import models
 
 
+# Stores each chat session belonging to a user.
 class Conversation(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(
@@ -18,12 +18,13 @@ class Conversation(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ['-updated_at']
+        ordering = ['-updated_at']  # Show newest chats first
 
-    def __str__(self) -> str:
-        return f'{self.title} ({self.id})'
+    def __str__(self):
+        return self.title
 
 
+# Stores every message inside a conversation (user, assistant, or system).
 class Message(models.Model):
     class Role(models.TextChoices):
         SYSTEM = 'system', 'System'
@@ -38,12 +39,15 @@ class Message(models.Model):
     )
     role = models.CharField(max_length=20, choices=Role.choices)
     content = models.TextField()
+
+    # Used by the clarification workflow when the AI needs more details.
     needs_clarification = models.BooleanField(default=False)
     clarification_questions = models.JSONField(default=list, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ['created_at', 'id']
+        ordering = ['created_at', 'id']  # Keep messages in oldest-to-newest order
 
-    def __str__(self) -> str:
-        return f'[{self.role}] {self.content[:40]}'
+    def __str__(self):
+        return f'{self.role}: {self.content[:40]}'
