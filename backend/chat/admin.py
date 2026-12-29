@@ -1,12 +1,12 @@
 from django.contrib import admin
 
-from .models import Conversation, Message, Requirement
+from .models import Conversation, Message
 
 
 class MessageInline(admin.TabularInline):
     model = Message
     extra = 0
-    readonly_fields = ('id', 'role', 'content', 'created_at')
+    readonly_fields = ('id', 'role', 'content', 'needs_clarification', 'clarification_questions', 'created_at')
 
 
 @admin.register(Conversation)
@@ -26,10 +26,3 @@ class MessageAdmin(admin.ModelAdmin):
     @admin.display(description='Content')
     def short_content(self, obj: Message) -> str:
         return obj.content[:60]
-
-
-@admin.register(Requirement)
-class RequirementAdmin(admin.ModelAdmin):
-    list_display = ('title', 'user', 'conversation', 'status', 'approved_by', 'approved_at', 'updated_at')
-    list_filter = ('status', 'user', 'approved_by')
-    search_fields = ('title', 'description', 'rejection_reason', 'user__username')

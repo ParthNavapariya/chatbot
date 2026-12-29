@@ -12,8 +12,15 @@ from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
-from .models import Conversation, Message, Requirement
-from .services import AIServiceError, ChatReplyResult, generate_chat_result, generate_reply
+from .models import Conversation, Message
+from .services import (
+    AIServiceError,
+    ChatReplyResult,
+    _cached_clients,
+    generate_chat_result,
+    generate_reply,
+    stream_chat_chunks,
+)
 
 User = get_user_model()
 
@@ -85,7 +92,6 @@ class ChatbotAPITests(APITestCase):
         me_response = self.client.get(reverse('auth-me'))
         self.assertEqual(me_response.status_code, status.HTTP_200_OK)
         self.assertEqual(me_response.data['username'], 'charlie')
-        self.assertFalse(me_response.data['is_staff'])
 
     def test_send_message_creates_owned_conversation_and_reply(self):
         response = self.client.post(
@@ -331,9 +337,11 @@ class ChatbotAPITests(APITestCase):
     AI_SYSTEM_PROMPT='Be brief.',
     AI_MAX_OUTPUT_TOKENS=256,
     AI_CLARIFICATION_ENABLED=True,
+    AI_REQUEST_TIMEOUT_SECONDS=30,
 )
 class GeminiIntegrationTests(APITestCase):
     def setUp(self):
+        _cached_clients.clear()
         self.user, self.token = _create_user_and_token('gemini_user')
         self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token.key}')
 
@@ -362,6 +370,7 @@ class GeminiIntegrationTests(APITestCase):
             input='Say hello',
             system_instruction='Be brief.',
             generation_config={'max_output_tokens': 256},
+            timeout=30,
         )
 
     @patch('chat.services.genai.Client')
@@ -489,287 +498,68 @@ class GeminiIntegrationTests(APITestCase):
             generate_reply('Hello')
         self.assertIn('Quota exceeded', str(ctx.exception))
 
+    @patch('chat.services.genai.Client')
+    def test_streaming_endpoint_emits_sse_events_and_saves_messages(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.interactions.create.return_value = [
+            SimpleNamespace(event_type='interaction.created'),
+            SimpleNamespace(
+                event_type='step.delta',
+                delta=SimpleNamespace(type='text', text='Hello '),
+            ),
+            SimpleNamespace(
+                event_type='step.delta',
+                delta=SimpleNamespace(type='text', text='world!'),
+            ),
+            SimpleNamespace(event_type='interaction.completed'),
+        ]
+        mock_client_cls.return_value = mock_client
 
-class RequirementAPITests(APITestCase):
-    def setUp(self):
-        self.alice, self.alice_token = _create_user_and_token('req_alice')
-        self.bob, self.bob_token = _create_user_and_token('req_bob')
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.alice_token.key}')
-        self.alice_chat = Conversation.objects.create(user=self.alice, title='Portfolio Site')
-        self.other_chat = Conversation.objects.create(user=self.alice, title='Blog App')
-
-    def test_requirement_crud_and_conversation_association(self):
-        # Create linked requirement via main endpoint
-        create_res = self.client.post(
-            reverse('requirement-list-create'),
-            {
-                'conversation': str(self.alice_chat.id),
-                'title': 'Photo Gallery',
-                'description': 'Responsive gallery grid with lightbox.',
-                'status': Requirement.Status.CONFIRMED,
-            },
+        response = self.client.post(
+            reverse('chat-message-stream'),
+            {'message': 'Hi stream'},
             format='json',
         )
-        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
-        req_id = create_res.data['id']
-        self.assertEqual(create_res.data['conversation'], self.alice_chat.id)
-        self.assertEqual(create_res.data['status'], Requirement.Status.CONFIRMED)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/event-stream')
 
-        # Create standalone requirement
-        standalone_res = self.client.post(
-            reverse('requirement-list-create'),
-            {'title': 'Contact Form', 'description': 'Email validation required.'},
+        body = b''.join(response.streaming_content).decode('utf-8')
+        events = [
+            json.loads(block.removeprefix('data: '))
+            for block in body.strip().split('\n\n')
+            if block.startswith('data: ')
+        ]
+        self.assertEqual(events[0]['type'], 'start')
+        self.assertEqual(
+            [e['text'] for e in events if e['type'] == 'delta'],
+            ['Hello ', 'world!'],
+        )
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['reply']['content'], 'Hello world!')
+        self.assertEqual(Conversation.objects.count(), 1)
+        self.assertEqual(Message.objects.count(), 2)
+
+    @patch('chat.services.genai.Client')
+    def test_streaming_error_cleans_up_new_conversation(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client.interactions.create.side_effect = RuntimeError('Stream dropped')
+        mock_client_cls.return_value = mock_client
+
+        response = self.client.post(
+            reverse('chat-message-stream'),
+            {'message': 'Fail stream'},
             format='json',
         )
-        self.assertEqual(standalone_res.status_code, status.HTTP_201_CREATED)
-        self.assertIsNone(standalone_res.data['conversation'])
-        self.assertEqual(standalone_res.data['status'], Requirement.Status.DRAFT)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = b''.join(response.streaming_content).decode('utf-8')
+        self.assertIn('"type": "error"', body)
+        self.assertIn('Stream dropped', body)
+        self.assertEqual(Conversation.objects.count(), 0)
+        self.assertEqual(Message.objects.count(), 0)
 
-        # List all own requirements
-        list_res = self.client.get(reverse('requirement-list-create'))
-        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(list_res.data['count'], 2)
+    @override_settings(AI_PROVIDER='echo')
+    def test_echo_stream_yields_word_chunks(self):
+        chunks = list(stream_chat_chunks('hello there', history=[]))
+        self.assertGreater(len(chunks), 3)
+        self.assertIn('hello there', ''.join(chunks))
 
-        # Filter by conversation_id query param
-        filtered_res = self.client.get(
-            reverse('requirement-list-create'),
-            {'conversation_id': str(self.alice_chat.id)},
-        )
-        self.assertEqual(filtered_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(filtered_res.data['count'], 1)
-        self.assertEqual(filtered_res.data['results'][0]['id'], req_id)
-
-        # Retrieve detail
-        detail_res = self.client.get(reverse('requirement-detail', kwargs={'pk': req_id}))
-        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(detail_res.data['title'], 'Photo Gallery')
-
-        # Update requirement
-        patch_res = self.client.patch(
-            reverse('requirement-detail', kwargs={'pk': req_id}),
-            {'title': 'Photo Gallery v2', 'status': Requirement.Status.COMPLETED},
-            format='json',
-        )
-        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(patch_res.data['title'], 'Photo Gallery v2')
-        self.assertEqual(patch_res.data['status'], Requirement.Status.COMPLETED)
-
-        # Delete requirement
-        delete_res = self.client.delete(reverse('requirement-detail', kwargs={'pk': req_id}))
-        self.assertEqual(delete_res.status_code, status.HTTP_204_NO_CONTENT)
-        self.assertEqual(Requirement.objects.filter(id=req_id).count(), 0)
-
-    def test_nested_conversation_requirements_endpoint(self):
-        post_res = self.client.post(
-            reverse('conversation-requirements', kwargs={'pk': self.alice_chat.id}),
-            {'title': 'Dark Mode', 'description': 'Support system theme.'},
-            format='json',
-        )
-        self.assertEqual(post_res.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(post_res.data['conversation'], self.alice_chat.id)
-
-        Requirement.objects.create(
-            user=self.alice,
-            conversation=self.other_chat,
-            title='Markdown Editor',
-        )
-
-        get_res = self.client.get(
-            reverse('conversation-requirements', kwargs={'pk': self.alice_chat.id})
-        )
-        self.assertEqual(get_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(get_res.data['count'], 1)
-        self.assertEqual(get_res.data['results'][0]['title'], 'Dark Mode')
-
-    def test_users_cannot_access_or_link_other_users_requirements(self):
-        alice_req = Requirement.objects.create(
-            user=self.alice,
-            conversation=self.alice_chat,
-            title='Private Requirement',
-        )
-
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.bob_token.key}')
-
-        list_res = self.client.get(reverse('requirement-list-create'))
-        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(list_res.data['count'], 0)
-
-        self.assertEqual(
-            self.client.get(
-                reverse('requirement-detail', kwargs={'pk': alice_req.id})
-            ).status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
-        self.assertEqual(
-            self.client.patch(
-                reverse('requirement-detail', kwargs={'pk': alice_req.id}),
-                {'title': 'Tampered'},
-                format='json',
-            ).status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
-        self.assertEqual(
-            self.client.delete(
-                reverse('requirement-detail', kwargs={'pk': alice_req.id})
-            ).status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
-        # Bob cannot link a requirement to Alice's conversation
-        self.assertEqual(
-            self.client.post(
-                reverse('requirement-list-create'),
-                {'conversation': str(self.alice_chat.id), 'title': 'Injected'},
-                format='json',
-            ).status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-        self.assertEqual(
-            self.client.post(
-                reverse('conversation-requirements', kwargs={'pk': self.alice_chat.id}),
-                {'title': 'Injected'},
-                format='json',
-            ).status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
-
-    def test_unauthenticated_requirement_requests_rejected(self):
-        self.client.credentials()
-        self.assertEqual(
-            self.client.get(reverse('requirement-list-create')).status_code,
-            status.HTTP_401_UNAUTHORIZED,
-        )
-
-
-class RequirementApprovalAndPermissionTests(APITestCase):
-    def setUp(self):
-        self.alice, self.alice_token = _create_user_and_token('appr_alice')
-        self.bob, self.bob_token = _create_user_and_token('appr_bob')
-        self.admin = User.objects.create_user(
-            username='appr_admin',
-            password='adminpass123',
-            is_staff=True,
-        )
-        self.admin_token = Token.objects.create(user=self.admin)
-        self.requirement = Requirement.objects.create(
-            user=self.alice,
-            title='Payment Gateway',
-            description='Integrate Stripe checkout.',
-        )
-
-    def test_cannot_bypass_workflow_via_patch_status(self):
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.alice_token.key}')
-        for blocked_status in (
-            Requirement.Status.PENDING,
-            Requirement.Status.APPROVED,
-            Requirement.Status.REJECTED,
-        ):
-            res = self.client.patch(
-                reverse('requirement-detail', kwargs={'pk': self.requirement.id}),
-                {'status': blocked_status},
-                format='json',
-            )
-            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_submit_reject_resubmit_and_approve_workflow(self):
-        # Owner submits draft -> pending
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.alice_token.key}')
-        submit_res = self.client.post(
-            reverse('requirement-submit', kwargs={'pk': self.requirement.id})
-        )
-        self.assertEqual(submit_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(submit_res.data['status'], Requirement.Status.PENDING)
-
-        # Cannot submit twice
-        dup_submit_res = self.client.post(
-            reverse('requirement-submit', kwargs={'pk': self.requirement.id})
-        )
-        self.assertEqual(dup_submit_res.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # Non-admin users cannot approve or reject
-        for token in (self.alice_token, self.bob_token):
-            self.client.credentials(HTTP_AUTHORIZATION=f'Token {token.key}')
-            self.assertEqual(
-                self.client.post(
-                    reverse('requirement-approve', kwargs={'pk': self.requirement.id})
-                ).status_code,
-                status.HTTP_403_FORBIDDEN,
-            )
-            self.assertEqual(
-                self.client.post(
-                    reverse('requirement-reject', kwargs={'pk': self.requirement.id}),
-                    {'rejection_reason': 'Nope'},
-                    format='json',
-                ).status_code,
-                status.HTTP_403_FORBIDDEN,
-            )
-
-        # Admin sees all requirements and filters pending queue
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
-        queue_res = self.client.get(
-            reverse('requirement-list-create'),
-            {'status': Requirement.Status.PENDING},
-        )
-        self.assertEqual(queue_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(queue_res.data['count'], 1)
-
-        # Rejection requires a reason
-        bad_reject_res = self.client.post(
-            reverse('requirement-reject', kwargs={'pk': self.requirement.id}),
-            {'rejection_reason': '   '},
-            format='json',
-        )
-        self.assertEqual(bad_reject_res.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # Admin rejects with reason
-        reject_res = self.client.post(
-            reverse('requirement-reject', kwargs={'pk': self.requirement.id}),
-            {'rejection_reason': 'Please specify currency and refund policy.'},
-            format='json',
-        )
-        self.assertEqual(reject_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(reject_res.data['status'], Requirement.Status.REJECTED)
-        self.assertEqual(reject_res.data['approved_by'], self.admin.id)
-        self.assertEqual(reject_res.data['approved_by_username'], 'appr_admin')
-        self.assertIsNotNone(reject_res.data['approved_at'])
-        self.assertEqual(
-            reject_res.data['rejection_reason'],
-            'Please specify currency and refund policy.',
-        )
-
-        # Cannot approve a rejected requirement directly
-        self.assertEqual(
-            self.client.post(
-                reverse('requirement-approve', kwargs={'pk': self.requirement.id})
-            ).status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-
-        # Owner updates and re-submits -> clears previous review info
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.alice_token.key}')
-        resubmit_res = self.client.post(
-            reverse('requirement-submit', kwargs={'pk': self.requirement.id})
-        )
-        self.assertEqual(resubmit_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(resubmit_res.data['status'], Requirement.Status.PENDING)
-        self.assertIsNone(resubmit_res.data['approved_by'])
-        self.assertIsNone(resubmit_res.data['approved_at'])
-        self.assertEqual(resubmit_res.data['rejection_reason'], '')
-
-        # Admin approves resubmitted requirement
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
-        approve_res = self.client.post(
-            reverse('requirement-approve', kwargs={'pk': self.requirement.id})
-        )
-        self.assertEqual(approve_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(approve_res.data['status'], Requirement.Status.APPROVED)
-        self.assertEqual(approve_res.data['approved_by'], self.admin.id)
-        self.assertEqual(approve_res.data['approved_by_username'], 'appr_admin')
-        self.assertIsNotNone(approve_res.data['approved_at'])
-        self.assertEqual(approve_res.data['rejection_reason'], '')
-
-    def test_other_user_cannot_submit_someone_elses_requirement(self):
-        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.bob_token.key}')
-        res = self.client.post(
-            reverse('requirement-submit', kwargs={'pk': self.requirement.id})
-        )
-        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)

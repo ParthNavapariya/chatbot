@@ -1,27 +1,26 @@
+import json
+
 from django.conf import settings
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count
+from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
-from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.serializers import AuthTokenSerializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Conversation, Message, Requirement
-from .permissions import IsAdminApprover, IsOwnerOrAdmin
+from .models import Conversation, Message
 from .serializers import (
     ChatRequestSerializer,
     ConversationDetailSerializer,
     ConversationSerializer,
     MessageSerializer,
     RegisterSerializer,
-    RequirementRejectSerializer,
-    RequirementSerializer,
     UserSerializer,
 )
-from .services import AIServiceError, generate_chat_result
+from .services import AIServiceError, generate_chat_result, stream_chat_chunks
 
 
 def _get_recent_history(conversation: Conversation) -> list[dict[str, str]]:
@@ -217,6 +216,87 @@ class ConversationMessagesView(generics.ListAPIView):
         return Response(payload, status=status.HTTP_201_CREATED)
 
 
+def _format_sse_event(payload: dict) -> str:
+    return f'data: {json.dumps(payload)}\n\n'
+
+
+class ChatMessageStreamView(APIView):
+    """Stream AI reply chunks over Server-Sent Events (SSE) and persist both messages."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = ChatRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_text = serializer.validated_data['message']
+        conversation_id = serializer.validated_data.get('conversation_id')
+        created_new_conversation = False
+
+        if conversation_id:
+            conversation = get_object_or_404(
+                Conversation,
+                id=conversation_id,
+                user=request.user,
+            )
+        else:
+            title = user_text[:60] if len(user_text) <= 60 else f'{user_text[:57]}...'
+            conversation = Conversation.objects.create(user=request.user, title=title)
+            created_new_conversation = True
+
+        history = _get_recent_history(conversation)
+        user_message = Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.USER,
+            content=user_text,
+        )
+
+        def event_stream():
+            collected_chunks: list[str] = []
+            yield _format_sse_event({
+                'type': 'start',
+                'conversation_id': str(conversation.id),
+                'user_message': MessageSerializer(user_message).data,
+            })
+
+            try:
+                for chunk in stream_chat_chunks(user_message=user_text, history=history):
+                    collected_chunks.append(chunk)
+                    yield _format_sse_event({'type': 'delta', 'text': chunk})
+            except AIServiceError as exc:
+                if created_new_conversation:
+                    conversation.delete()
+                else:
+                    user_message.delete()
+                yield _format_sse_event({
+                    'type': 'error',
+                    'detail': str(exc) or 'AI service failed to stream a reply.',
+                })
+                return
+
+            full_reply = ''.join(collected_chunks).strip()
+            assistant_message = Message.objects.create(
+                conversation=conversation,
+                role=Message.Role.ASSISTANT,
+                content=full_reply,
+            )
+            conversation.save(update_fields=['updated_at'])
+
+            yield _format_sse_event({
+                'type': 'done',
+                'conversation_id': str(conversation.id),
+                'reply': MessageSerializer(assistant_message).data,
+            })
+
+        response = StreamingHttpResponse(
+            event_stream(),
+            content_type='text/event-stream',
+        )
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response
+
+
 class ChatMessageView(APIView):
     """Send a chat message; creates a new conversation owned by request.user if omitted."""
 
@@ -234,169 +314,3 @@ class ChatMessageView(APIView):
         if error_response is not None:
             return error_response
         return Response(payload, status=status.HTTP_201_CREATED)
-
-
-class RequirementListCreateView(generics.ListCreateAPIView):
-    """List or create project requirements (admins see all; users see their own)."""
-
-    serializer_class = RequirementSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        queryset = Requirement.objects.select_related('conversation', 'approved_by')
-        if not self.request.user.is_staff:
-            queryset = queryset.filter(user=self.request.user)
-        conversation_id = self.request.query_params.get('conversation_id')
-        if conversation_id:
-            queryset = queryset.filter(conversation_id=conversation_id)
-        req_status = self.request.query_params.get('status')
-        if req_status:
-            queryset = queryset.filter(status=req_status)
-        return queryset.order_by('-updated_at', '-created_at')
-
-    def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
-
-
-class RequirementDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """View, update, or delete a single requirement (owner or admin)."""
-
-    serializer_class = RequirementSerializer
-    permission_classes = [permissions.IsAuthenticated, IsOwnerOrAdmin]
-
-    def get_queryset(self):
-        queryset = Requirement.objects.select_related('conversation', 'approved_by')
-        if self.request.user.is_staff:
-            return queryset
-        return queryset.filter(user=self.request.user)
-
-
-class RequirementSubmitView(APIView):
-    """Submit an own draft, confirmed, or rejected requirement for admin approval."""
-
-    permission_classes = [permissions.IsAuthenticated, IsOwnerOrAdmin]
-
-    def post(self, request, pk):
-        queryset = Requirement.objects.select_related('conversation', 'approved_by')
-        if not request.user.is_staff:
-            queryset = queryset.filter(user=request.user)
-        requirement = get_object_or_404(queryset, id=pk)
-        self.check_object_permissions(request, requirement)
-
-        allowed_from = {
-            Requirement.Status.DRAFT,
-            Requirement.Status.CONFIRMED,
-            Requirement.Status.REJECTED,
-        }
-        if requirement.status not in allowed_from:
-            return Response(
-                {'detail': f'Cannot submit a requirement with status "{requirement.status}".'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        requirement.status = Requirement.Status.PENDING
-        requirement.approved_by = None
-        requirement.approved_at = None
-        requirement.rejection_reason = ''
-        requirement.save(
-            update_fields=[
-                'status',
-                'approved_by',
-                'approved_at',
-                'rejection_reason',
-                'updated_at',
-            ]
-        )
-        return Response(RequirementSerializer(requirement).data, status=status.HTTP_200_OK)
-
-
-class RequirementApproveView(APIView):
-    """Approve a pending requirement (admin/staff only)."""
-
-    permission_classes = [IsAdminApprover]
-
-    def post(self, request, pk):
-        requirement = get_object_or_404(
-            Requirement.objects.select_related('conversation', 'approved_by'),
-            id=pk,
-        )
-        if requirement.status != Requirement.Status.PENDING:
-            return Response(
-                {'detail': 'Only pending requirements can be approved.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        requirement.status = Requirement.Status.APPROVED
-        requirement.approved_by = request.user
-        requirement.approved_at = timezone.now()
-        requirement.rejection_reason = ''
-        requirement.save(
-            update_fields=[
-                'status',
-                'approved_by',
-                'approved_at',
-                'rejection_reason',
-                'updated_at',
-            ]
-        )
-        return Response(RequirementSerializer(requirement).data, status=status.HTTP_200_OK)
-
-
-class RequirementRejectView(APIView):
-    """Reject a pending requirement with a reason (admin/staff only)."""
-
-    permission_classes = [IsAdminApprover]
-
-    def post(self, request, pk):
-        requirement = get_object_or_404(
-            Requirement.objects.select_related('conversation', 'approved_by'),
-            id=pk,
-        )
-        if requirement.status != Requirement.Status.PENDING:
-            return Response(
-                {'detail': 'Only pending requirements can be rejected.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        serializer = RequirementRejectSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        requirement.status = Requirement.Status.REJECTED
-        requirement.approved_by = request.user
-        requirement.approved_at = timezone.now()
-        requirement.rejection_reason = serializer.validated_data['rejection_reason']
-        requirement.save(
-            update_fields=[
-                'status',
-                'approved_by',
-                'approved_at',
-                'rejection_reason',
-                'updated_at',
-            ]
-        )
-        return Response(RequirementSerializer(requirement).data, status=status.HTTP_200_OK)
-
-
-class ConversationRequirementsView(generics.ListCreateAPIView):
-    """List or create requirements associated with a specific owned conversation."""
-
-    serializer_class = RequirementSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def _get_conversation(self):
-        return get_object_or_404(
-            Conversation,
-            id=self.kwargs['pk'],
-            user=self.request.user,
-        )
-
-    def get_queryset(self):
-        conversation = self._get_conversation()
-        return conversation.requirements.filter(user=self.request.user).order_by(
-            '-updated_at',
-            '-created_at',
-        )
-
-    def perform_create(self, serializer):
-        conversation = self._get_conversation()
-        serializer.save(user=self.request.user, conversation=conversation)

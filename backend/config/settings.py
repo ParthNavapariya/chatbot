@@ -185,7 +185,7 @@ REST_FRAMEWORK = {
 # Supported AI_PROVIDER values: 'gemini' (Google GenAI SDK), 'echo' (local test stub)
 AI_PROVIDER = os.getenv('AI_PROVIDER', 'gemini').strip().lower()
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY') or os.getenv('AI_API_KEY', '')
-AI_MODEL = os.getenv('AI_MODEL', 'gemini-helium').strip()
+AI_MODEL = os.getenv('AI_MODEL', 'gemini-3.5-flash-lite').strip()
 AI_SYSTEM_PROMPT = os.getenv(
     'AI_SYSTEM_PROMPT',
     'You are a helpful, concise AI assistant.',
@@ -193,3 +193,4 @@ AI_SYSTEM_PROMPT = os.getenv(
 AI_MAX_OUTPUT_TOKENS = int(os.getenv('AI_MAX_OUTPUT_TOKENS', '4096'))
 AI_MAX_HISTORY_MESSAGES = int(os.getenv('AI_MAX_HISTORY_MESSAGES', '20'))
 AI_CLARIFICATION_ENABLED = _get_env_bool('AI_CLARIFICATION_ENABLED', default=True)
+AI_REQUEST_TIMEOUT_SECONDS = int(os.getenv('AI_REQUEST_TIMEOUT_SECONDS', '30'))

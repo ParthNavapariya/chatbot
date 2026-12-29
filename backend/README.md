@@ -69,17 +69,8 @@ Chat endpoints માટે authentication જરૂરી છે (`Authorizatio
 | `DELETE` | `/api/chat/conversations/<uuid>/` | Token / Session | Delete own conversation |
 | `GET` | `/api/chat/conversations/<uuid>/messages/` | Token / Session | Fetch own conversation messages chronologically (paginated) |
 | `POST` | `/api/chat/conversations/<uuid>/messages/` | Token / Session | Send a message to an existing own conversation |
-| `GET` | `/api/chat/conversations/<uuid>/requirements/` | Token / Session | List requirements linked to an own conversation |
-| `POST` | `/api/chat/conversations/<uuid>/requirements/` | Token / Session | Create a requirement linked to an own conversation |
 | `POST` | `/api/chat/messages/` | Token / Session | Send a message (`conversation_id` optional — creates new conversation if omitted) |
-| `GET` | `/api/chat/requirements/` | Token / Session | List requirements (`?conversation_id=`, `?status=`; admins see all) |
-| `POST` | `/api/chat/requirements/` | Token / Session | Save a new project requirement (`draft`) |
-| `GET` | `/api/chat/requirements/<uuid>/` | Owner / Admin | View individual requirement details |
-| `PATCH` / `PUT` | `/api/chat/requirements/<uuid>/` | Owner / Admin | Update requirement (`title`, `description`, `conversation`) |
-| `DELETE` | `/api/chat/requirements/<uuid>/` | Owner / Admin | Delete requirement |
-| `POST` | `/api/chat/requirements/<uuid>/submit/` | Owner / Admin | Submit `draft`/`confirmed`/`rejected` requirement for approval (`pending`) |
-| `POST` | `/api/chat/requirements/<uuid>/approve/` | Admin (`is_staff`) | Approve a `pending` requirement (records `approved_by`, `approved_at`) |
-| `POST` | `/api/chat/requirements/<uuid>/reject/` | Admin (`is_staff`) | Reject a `pending` requirement with `rejection_reason` |
+| `POST` | `/api/chat/messages/stream/` | Token / Session | Stream AI reply word-by-word over SSE (`start`, `delta`, `done`, `error`) |
 
 ### Example Request (`POST /api/chat/messages/`)
 
@@ -105,11 +96,12 @@ Existing conversation continue કરવા માટે `conversation_id` pass 
    ```env
    AI_PROVIDER=gemini
    GEMINI_API_KEY=your-real-api-key
-   AI_MODEL=gemini-helium
+   AI_MODEL=gemini-3.5-flash-lite
    AI_SYSTEM_PROMPT=You are a helpful, concise AI assistant.
    AI_MAX_OUTPUT_TOKENS=4096
    AI_MAX_HISTORY_MESSAGES=20
    AI_CLARIFICATION_ENABLED=True
+   AI_REQUEST_TIMEOUT_SECONDS=30
    ```
    *(Offline testing માટે `AI_PROVIDER=echo` set કરી શકો છો.)*
 

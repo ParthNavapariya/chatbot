@@ -1,7 +1,7 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Conversation, Message, Requirement
+from .models import Conversation, Message
 
 User = get_user_model()
 
@@ -9,8 +9,8 @@ User = get_user_model()
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ('id', 'username', 'is_staff')
-        read_only_fields = ('id', 'username', 'is_staff')
+        fields = ('id', 'username')
+        read_only_fields = ('id', 'username')
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -71,64 +71,3 @@ class ChatRequestSerializer(serializers.Serializer):
         max_length=10000,
     )
     conversation_id = serializers.UUIDField(required=False, allow_null=True)
-
-
-class RequirementSerializer(serializers.ModelSerializer):
-    approved_by_username = serializers.CharField(
-        source='approved_by.username',
-        read_only=True,
-        default=None,
-    )
-
-    class Meta:
-        model = Requirement
-        fields = (
-            'id',
-            'conversation',
-            'title',
-            'description',
-            'status',
-            'approved_by',
-            'approved_by_username',
-            'approved_at',
-            'rejection_reason',
-            'created_at',
-            'updated_at',
-        )
-        read_only_fields = (
-            'id',
-            'approved_by',
-            'approved_by_username',
-            'approved_at',
-            'rejection_reason',
-            'created_at',
-            'updated_at',
-        )
-
-    def validate_status(self, value: str) -> str:
-        restricted = {
-            Requirement.Status.PENDING,
-            Requirement.Status.APPROVED,
-            Requirement.Status.REJECTED,
-        }
-        if value in restricted:
-            raise serializers.ValidationError(
-                'Use the /submit/, /approve/, or /reject/ endpoints to change approval status.'
-            )
-        return value
-
-    def validate_conversation(self, value):
-        if value is None:
-            return value
-        request = self.context.get('request')
-        if request is not None and not request.user.is_staff and value.user_id != request.user.id:
-            raise serializers.ValidationError('You can only link requirements to your own conversations.')
-        return value
-
-
-class RequirementRejectSerializer(serializers.Serializer):
-    rejection_reason = serializers.CharField(
-        allow_blank=False,
-        trim_whitespace=True,
-        max_length=1000,
-    )
