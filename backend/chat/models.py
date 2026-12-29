@@ -5,6 +5,11 @@ from django.db import models
 
 # Stores each chat session belonging to a user.
 class Conversation(models.Model):
+    class RequirementStatus(models.TextChoices):
+        IDLE = 'idle', 'Idle'
+        CLARIFYING = 'clarifying', 'Clarifying'
+        READY = 'ready', 'Ready'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -14,6 +19,16 @@ class Conversation(models.Model):
         blank=True,
     )
     title = models.CharField(max_length=255, default='New Chat')
+
+    # Tracks requirement clarification progress across turns.
+    requirement_status = models.CharField(
+        max_length=20,
+        choices=RequirementStatus.choices,
+        default=RequirementStatus.IDLE,
+    )
+    requirement_summary = models.JSONField(default=dict, blank=True)
+    missing_fields = models.JSONField(default=list, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

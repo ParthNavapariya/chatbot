@@ -57,8 +57,25 @@ class ConversationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Conversation
-        fields = ['id', 'title', 'message_count', 'created_at', 'updated_at']
-        read_only_fields = ['id', 'message_count', 'created_at', 'updated_at']
+        fields = [
+            'id',
+            'title',
+            'requirement_status',
+            'requirement_summary',
+            'missing_fields',
+            'message_count',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'requirement_status',
+            'requirement_summary',
+            'missing_fields',
+            'message_count',
+            'created_at',
+            'updated_at',
+        ]
 
 
 # Formats a full conversation along with all its messages.
@@ -68,8 +85,27 @@ class ConversationDetailSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Conversation
-        fields = ['id', 'title', 'message_count', 'created_at', 'updated_at', 'messages']
-        read_only_fields = ['id', 'message_count', 'created_at', 'updated_at', 'messages']
+        fields = [
+            'id',
+            'title',
+            'requirement_status',
+            'requirement_summary',
+            'missing_fields',
+            'message_count',
+            'created_at',
+            'updated_at',
+            'messages',
+        ]
+        read_only_fields = [
+            'id',
+            'requirement_status',
+            'requirement_summary',
+            'missing_fields',
+            'message_count',
+            'created_at',
+            'updated_at',
+            'messages',
+        ]
 
 
 # Validates an incoming chat prompt from the user.

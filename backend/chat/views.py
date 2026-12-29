@@ -20,7 +20,12 @@ from .serializers import (
     RegisterSerializer,
     UserSerializer,
 )
-from .services import AIServiceError, generate_chat_result, stream_chat_chunks
+from .services import (
+    AIServiceError,
+    analyze_requirement_state,
+    generate_chat_result,
+    stream_chat_chunks,
+)
 
 
 def _get_recent_history(conversation: Conversation) -> list[dict[str, str]]:
@@ -35,12 +40,68 @@ def _get_recent_history(conversation: Conversation) -> list[dict[str, str]]:
     return recent_desc
 
 
+def _get_requirement_state(conversation: Conversation) -> dict:
+    """Return current conversation requirement state for prompting the AI."""
+    return {
+        'requirement_status': conversation.requirement_status,
+        'requirement_summary': conversation.requirement_summary or {},
+        'missing_fields': conversation.missing_fields or [],
+    }
+
+
+def _apply_requirement_state(conversation: Conversation, result) -> tuple[bool, list[str]]:
+    """
+    Deterministic backend readiness gate.
+
+    - Merges newly collected requirement fields into conversation.requirement_summary.
+    - Forces status='clarifying' whenever missing_fields is non-empty or clarification is needed.
+    - Transitions to status='ready' only when no essential fields are missing.
+    """
+    merged_summary = dict(conversation.requirement_summary or {})
+    for key, value in (result.collected_requirements or {}).items():
+        merged_summary[key] = value
+
+    missing_fields = list(result.missing_fields or [])
+    is_active_requirement = (
+        result.is_requirement_request
+        or conversation.requirement_status == Conversation.RequirementStatus.CLARIFYING
+        or bool(result.needs_clarification)
+        or bool(missing_fields)
+    )
+
+    if is_active_requirement:
+        if missing_fields or result.needs_clarification:
+            conversation.requirement_status = Conversation.RequirementStatus.CLARIFYING
+            conversation.missing_fields = missing_fields
+            needs_clarification = True
+            questions = list(result.clarification_questions or [])
+        else:
+            conversation.requirement_status = Conversation.RequirementStatus.READY
+            conversation.missing_fields = []
+            needs_clarification = False
+            questions = []
+        conversation.requirement_summary = merged_summary
+    else:
+        needs_clarification = False
+        questions = []
+
+    conversation.save(
+        update_fields=[
+            'requirement_status',
+            'requirement_summary',
+            'missing_fields',
+            'updated_at',
+        ]
+    )
+    return needs_clarification, questions
+
+
 def _process_chat_message(
     user,
     user_text: str,
     conversation_id=None,
 ) -> tuple[Response | None, dict | None]:
-    """Validate user ownership, call AI service, and persist user+assistant messages atomically."""
+    """Validate ownership, call AI service, enforce readiness gate, and save atomically."""
     try:
         with transaction.atomic():
             if conversation_id:
@@ -54,6 +115,7 @@ def _process_chat_message(
                 conversation = Conversation.objects.create(user=user, title=title)
 
             history = _get_recent_history(conversation)
+            requirement_state = _get_requirement_state(conversation)
 
             user_message = Message.objects.create(
                 conversation=conversation,
@@ -61,16 +123,21 @@ def _process_chat_message(
                 content=user_text,
             )
 
-            result = generate_chat_result(user_message=user_text, history=history)
+            result = generate_chat_result(
+                user_message=user_text,
+                history=history,
+                requirement_state=requirement_state,
+            )
+
+            needs_clarification, questions = _apply_requirement_state(conversation, result)
 
             assistant_message = Message.objects.create(
                 conversation=conversation,
                 role=Message.Role.ASSISTANT,
                 content=result.reply,
-                needs_clarification=result.needs_clarification,
-                clarification_questions=result.clarification_questions,
+                needs_clarification=needs_clarification,
+                clarification_questions=questions,
             )
-            conversation.save(update_fields=['updated_at'])
     except AIServiceError as exc:
         return (
             Response(
@@ -82,6 +149,9 @@ def _process_chat_message(
 
     return None, {
         'conversation_id': str(conversation.id),
+        'requirement_status': conversation.requirement_status,
+        'requirement_summary': conversation.requirement_summary,
+        'missing_fields': conversation.missing_fields,
         'needs_clarification': assistant_message.needs_clarification,
         'clarification_questions': assistant_message.clarification_questions,
         'user_message': MessageSerializer(user_message).data,
@@ -221,7 +291,7 @@ def _format_sse_event(payload: dict) -> str:
 
 
 class ChatMessageStreamView(APIView):
-    """Stream AI reply chunks over Server-Sent Events (SSE) and persist both messages."""
+    """Stream AI reply chunks over SSE, update requirement state, and persist both messages."""
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -245,6 +315,8 @@ class ChatMessageStreamView(APIView):
             created_new_conversation = True
 
         history = _get_recent_history(conversation)
+        requirement_state = _get_requirement_state(conversation)
+
         user_message = Message.objects.create(
             conversation=conversation,
             role=Message.Role.USER,
@@ -260,7 +332,11 @@ class ChatMessageStreamView(APIView):
             })
 
             try:
-                for chunk in stream_chat_chunks(user_message=user_text, history=history):
+                for chunk in stream_chat_chunks(
+                    user_message=user_text,
+                    history=history,
+                    requirement_state=requirement_state,
+                ):
                     collected_chunks.append(chunk)
                     yield _format_sse_event({'type': 'delta', 'text': chunk})
             except AIServiceError as exc:
@@ -275,16 +351,31 @@ class ChatMessageStreamView(APIView):
                 return
 
             full_reply = ''.join(collected_chunks).strip()
+
+            state_result = analyze_requirement_state(
+                user_message=user_text,
+                assistant_reply=full_reply,
+                history=history,
+                requirement_state=requirement_state,
+            )
+            needs_clarification, questions = _apply_requirement_state(conversation, state_result)
+
             assistant_message = Message.objects.create(
                 conversation=conversation,
                 role=Message.Role.ASSISTANT,
                 content=full_reply,
+                needs_clarification=needs_clarification,
+                clarification_questions=questions,
             )
-            conversation.save(update_fields=['updated_at'])
 
             yield _format_sse_event({
                 'type': 'done',
                 'conversation_id': str(conversation.id),
+                'requirement_status': conversation.requirement_status,
+                'requirement_summary': conversation.requirement_summary,
+                'missing_fields': conversation.missing_fields,
+                'needs_clarification': assistant_message.needs_clarification,
+                'clarification_questions': assistant_message.clarification_questions,
                 'reply': MessageSerializer(assistant_message).data,
             })
 
