@@ -1,7 +1,8 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Conversation, Message, UserStory
+from .models import Conversation, Message, RequirementVersion, UserStory
+from .versioning import verify_version_integrity
 
 User = get_user_model()
 
@@ -208,4 +209,67 @@ class UserStoryRefineSerializer(serializers.Serializer):
             raise serializers.ValidationError({'feedback': 'Invalid request body; expected a JSON object.'})
         if 'feedback' in data and not isinstance(data['feedback'], str):
             raise serializers.ValidationError({'feedback': 'Feedback must be a string.'})
+        return super().to_internal_value(data)
+
+
+# Serializes an immutable requirement version snapshot with integrity status.
+class RequirementVersionSerializer(serializers.ModelSerializer):
+    project_id = serializers.UUIDField(source='conversation_id', read_only=True)
+    verification_status = serializers.SerializerMethodField()
+
+    class Meta:
+        model = RequirementVersion
+        fields = [
+            'id',
+            'project_id',
+            'version_number',
+            'content',
+            'structured_content',
+            'status',
+            'source',
+            'change_note',
+            'content_hash',
+            'verification_status',
+            'created_by',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_verification_status(self, obj):
+        return 'verified' if verify_version_integrity(obj)['verified'] else 'integrity_error'
+
+
+# Validates input when creating a new immutable requirement version snapshot.
+class RequirementVersionCreateSerializer(serializers.Serializer):
+    content = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        trim_whitespace=False,
+        max_length=200000,
+    )
+    structured_content = serializers.DictField(required=False)
+    change_note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        trim_whitespace=True,
+        max_length=500,
+    )
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError({'detail': 'Invalid request body; expected a JSON object.'})
+        if 'content' in data and data['content'] is not None and not isinstance(data['content'], str):
+            raise serializers.ValidationError({'content': 'Content must be a string.'})
+        if (
+            'structured_content' in data
+            and data['structured_content'] is not None
+            and not isinstance(data['structured_content'], dict)
+        ):
+            raise serializers.ValidationError({'structured_content': 'structured_content must be a JSON object.'})
+        if (
+            'change_note' in data
+            and data['change_note'] is not None
+            and not isinstance(data['change_note'], str)
+        ):
+            raise serializers.ValidationError({'change_note': 'change_note must be a string.'})
         return super().to_internal_value(data)

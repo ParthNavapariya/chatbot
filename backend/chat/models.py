@@ -1,5 +1,6 @@
 import uuid
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 
 
@@ -115,3 +116,91 @@ class UserStory(models.Model):
 
     def __str__(self):
         return f'{self.story_code}: {self.epic}'
+
+
+class RequirementVersionQuerySet(models.QuerySet):
+    """Blocks bulk overwrites and deletes so historical requirement versions stay immutable."""
+
+    def update(self, **kwargs):
+        allowed_fields = {'status'}
+        if not kwargs or set(kwargs.keys()) != allowed_fields:
+            raise ValidationError(
+                'Requirement versions are immutable; only status transitions are permitted.'
+            )
+        if kwargs['status'] not in {
+            RequirementVersion.Status.SUPERSEDED,
+            RequirementVersion.Status.ARCHIVED,
+        }:
+            raise ValidationError('Invalid version status transition.')
+        return super().update(**kwargs)
+
+    def delete(self):
+        raise ValidationError('Requirement versions are immutable and cannot be deleted.')
+
+
+# Stores immutable snapshots of project requirements and user stories per version.
+class RequirementVersion(models.Model):
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Active'
+        SUPERSEDED = 'superseded', 'Superseded'
+        ARCHIVED = 'archived', 'Archived'
+
+    class Source(models.TextChoices):
+        MANUAL = 'manual', 'Manual'
+        EDIT = 'edit', 'Edit'
+        GENERATION = 'generation', 'Generation'
+        REFINEMENT = 'refinement', 'Refinement'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation,
+        on_delete=models.CASCADE,
+        related_name='requirement_versions',
+    )
+    version_number = models.PositiveIntegerField()
+    content = models.TextField(blank=True, default='')
+    structured_content = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+    source = models.CharField(
+        max_length=20,
+        choices=Source.choices,
+        default=Source.MANUAL,
+    )
+    change_note = models.CharField(max_length=500, blank=True, default='')
+    content_hash = models.CharField(max_length=64, blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_requirement_versions',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = RequirementVersionQuerySet.as_manager()
+
+    class Meta:
+        ordering = ['-version_number', '-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['conversation', 'version_number'],
+                name='unique_version_number_per_conversation',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError(
+                'Requirement versions are immutable and cannot be modified after creation.'
+            )
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Requirement versions are immutable and cannot be deleted.')
+
+    def __str__(self):
+        return f'{self.conversation_id} v{self.version_number} ({self.status})'

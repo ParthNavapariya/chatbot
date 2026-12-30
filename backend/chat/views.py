@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .markdown_utils import clean_markdown
-from .models import Conversation, Message, UserStory
+from .models import Conversation, Message, RequirementVersion, UserStory
 from .serializers import (
     ChatRequestSerializer,
     ConversationDetailSerializer,
@@ -24,6 +24,8 @@ from .serializers import (
     MessageContentUpdateSerializer,
     MessageSerializer,
     RegisterSerializer,
+    RequirementVersionCreateSerializer,
+    RequirementVersionSerializer,
     UserSerializer,
     UserStoryGenerateSerializer,
     UserStoryRefineSerializer,
@@ -36,6 +38,11 @@ from .services import (
     generate_user_stories,
     refine_user_story,
     stream_chat_chunks,
+)
+from .versioning import (
+    build_structured_snapshot,
+    compare_requirement_versions,
+    create_requirement_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -476,8 +483,31 @@ class MessageDetailUpdateView(generics.RetrieveUpdateAPIView):
         serializer.is_valid(raise_exception=True)
 
         with transaction.atomic():
+            locked_conversation = Conversation.objects.select_for_update().get(
+                pk=instance.conversation_id
+            )
+            previous_content = instance.content
+            if not RequirementVersion.objects.filter(conversation=locked_conversation).exists():
+                create_requirement_version(
+                    conversation=locked_conversation,
+                    user=request.user,
+                    content=previous_content,
+                    structured_content=build_structured_snapshot(locked_conversation),
+                    source=RequirementVersion.Source.GENERATION,
+                    change_note='Initial baseline before edit',
+                )
+
             message = serializer.save()
-            message.conversation.save(update_fields=['updated_at'])
+            locked_conversation.save(update_fields=['updated_at'])
+
+            create_requirement_version(
+                conversation=locked_conversation,
+                user=request.user,
+                content=message.content,
+                structured_content=build_structured_snapshot(locked_conversation),
+                source=RequirementVersion.Source.EDIT,
+                change_note='Edited AI-generated requirement content',
+            )
 
         return Response(MessageSerializer(message).data, status=status.HTTP_200_OK)
 
@@ -743,11 +773,19 @@ class UserStoryListGenerateView(APIView):
             )
 
         with transaction.atomic():
+            locked_conversation = Conversation.objects.select_for_update().get(pk=conversation.pk)
             created_stories = [
-                UserStory.objects.create(conversation=conversation, **story_data)
+                UserStory.objects.create(conversation=locked_conversation, **story_data)
                 for story_data in generated['stories']
             ]
-            conversation.save(update_fields=['updated_at'])
+            locked_conversation.save(update_fields=['updated_at'])
+
+            create_requirement_version(
+                conversation=locked_conversation,
+                user=request.user,
+                source=RequirementVersion.Source.GENERATION,
+                change_note=f'Generated {len(created_stories)} user stories',
+            )
 
         return Response(
             {
@@ -807,6 +845,18 @@ class UserStoryRefineView(APIView):
             )
 
         with transaction.atomic():
+            locked_conversation = Conversation.objects.select_for_update().get(
+                pk=story.conversation_id
+            )
+            if not RequirementVersion.objects.filter(conversation=locked_conversation).exists():
+                create_requirement_version(
+                    conversation=locked_conversation,
+                    user=request.user,
+                    structured_content=build_structured_snapshot(locked_conversation),
+                    source=RequirementVersion.Source.GENERATION,
+                    change_note=f'Baseline before refining {story.story_code}',
+                )
+
             history = list(story.refinement_history or [])
             history.append({
                 'version': story.version,
@@ -830,6 +880,144 @@ class UserStoryRefineView(APIView):
             story.version += 1
             story.refinement_history = history
             story.save()
-            story.conversation.save(update_fields=['updated_at'])
+            locked_conversation.save(update_fields=['updated_at'])
+
+            create_requirement_version(
+                conversation=locked_conversation,
+                user=request.user,
+                structured_content=build_structured_snapshot(locked_conversation),
+                source=RequirementVersion.Source.REFINEMENT,
+                change_note=f'Refined {story.story_code}: {feedback[:120]}',
+            )
 
         return Response(UserStorySerializer(story).data, status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# 7. Requirement version management & audit views
+# ---------------------------------------------------------------------------
+
+def _resolve_version(conversation, raw_ref):
+    """Resolve a version by UUID or positive integer version_number within one project."""
+    cleaned = (raw_ref or '').strip()
+    if not cleaned:
+        return None, Response(
+            {'detail': 'Both "from" and "to" version identifiers are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if cleaned.isdigit():
+        version_number = int(cleaned)
+        if version_number < 1:
+            return None, Response(
+                {'detail': f'Invalid version number "{cleaned}".'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        version = RequirementVersion.objects.filter(
+            conversation=conversation,
+            version_number=version_number,
+        ).first()
+        if version is None:
+            return None, Response(
+                {'detail': f'Version v{version_number} not found in this project.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return version, None
+
+    try:
+        version_uuid = uuid.UUID(cleaned)
+    except ValueError:
+        return None, Response(
+            {'detail': f'Invalid version identifier "{cleaned}".'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    version = RequirementVersion.objects.filter(
+        conversation=conversation,
+        id=version_uuid,
+    ).first()
+    if version is None:
+        return None, Response(
+            {'detail': f'Version "{cleaned}" not found in this project.'},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    return version, None
+
+
+class RequirementVersionListCreateView(APIView):
+    """List immutable requirement versions or create a new version snapshot."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, conversation_id):
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
+        versions = conversation.requirement_versions.all()
+        return Response(
+            {
+                'project_id': str(conversation.id),
+                'count': versions.count(),
+                'versions': RequirementVersionSerializer(versions, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request, conversation_id):
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
+        serializer = RequirementVersionCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        data = serializer.validated_data
+        try:
+            version = create_requirement_version(
+                conversation=conversation,
+                user=request.user,
+                content=data.get('content'),
+                structured_content=data.get('structured_content'),
+                source=RequirementVersion.Source.MANUAL,
+                change_note=data.get('change_note', ''),
+            )
+        except RuntimeError as exc:
+            return Response(
+                {'detail': str(exc)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            RequirementVersionSerializer(version).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class RequirementVersionDetailView(generics.RetrieveAPIView):
+    """Retrieve a single immutable requirement version (PUT/PATCH/DELETE disallowed)."""
+
+    serializer_class = RequirementVersionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return RequirementVersion.objects.filter(
+            conversation_id=self.kwargs['conversation_id'],
+            conversation__user=self.request.user,
+        )
+
+
+class RequirementVersionCompareView(APIView):
+    """Compare two immutable requirement versions and return a structured audit report."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, conversation_id):
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
+        from_ref = request.query_params.get('from', '')
+        to_ref = request.query_params.get('to', '')
+
+        old_version, err = _resolve_version(conversation, from_ref)
+        if err is not None:
+            return err
+
+        new_version, err = _resolve_version(conversation, to_ref)
+        if err is not None:
+            return err
+
+        report = compare_requirement_versions(old_version, new_version)
+        return Response(report, status=status.HTTP_200_OK)
