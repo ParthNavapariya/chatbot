@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelMessageStream,
   checkHealth,
   deleteConversation,
-  generateUserStories,
   getConversation,
   listConversations,
-  listUserStories,
-  refineUserStory,
   sendMessageStream,
   updateConversation,
   updateMessageContent,
@@ -21,6 +19,10 @@ const WELCOME_MESSAGE = {
   needs_clarification: false,
   clarification_questions: [],
 };
+
+function createDraftKey() {
+  return `draft-${crypto.randomUUID()}`;
+}
 
 function getSavedConversationId() {
   try {
@@ -42,42 +44,55 @@ export function saveActiveConversationId(conversationId) {
   }
 }
 
+function removeKey(obj, key) {
+  if (!(key in obj)) return obj;
+  const next = { ...obj };
+  delete next[key];
+  return next;
+}
+
 function useChat() {
+  const initialConversationId = getSavedConversationId();
   const [conversations, setConversations] = useState([]);
-  const [activeConversationId, setActiveConversationId] = useState(() =>
-    getSavedConversationId()
+  const [activeConversationId, setActiveConversationId] = useState(initialConversationId);
+  const [activeChatKey, setActiveChatKey] = useState(
+    () => initialConversationId || createDraftKey()
   );
-  const [messages, setMessages] = useState([WELCOME_MESSAGE]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [messagesByChat, setMessagesByChat] = useState({});
+  const [streamStatusByChat, setStreamStatusByChat] = useState({});
+  const [errorByChat, setErrorByChat] = useState({});
   const [isLoadingConversations, setIsLoadingConversations] = useState(false);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
-  const [error, setError] = useState('');
+  const [globalError, setGlobalError] = useState('');
   const [health, setHealth] = useState(null);
-  const [stories, setStories] = useState([]);
-  const [duplicateWarnings, setDuplicateWarnings] = useState([]);
-  const [isLoadingStories, setIsLoadingStories] = useState(false);
-  const [isGeneratingStories, setIsGeneratingStories] = useState(false);
-  const [refiningStoryId, setRefiningStoryId] = useState(null);
-  const [storiesError, setStoriesError] = useState('');
 
-  const loadStories = useCallback(async (conversationId) => {
-    if (!conversationId) {
-      setStories([]);
-      setDuplicateWarnings([]);
-      setStoriesError('');
-      return;
-    }
-    setIsLoadingStories(true);
-    setStoriesError('');
-    try {
-      const data = await listUserStories(conversationId);
-      setStories(Array.isArray(data?.stories) ? data.stories : []);
-    } catch (requestError) {
-      setStoriesError(requestError.message || 'Unable to load user stories.');
-    } finally {
-      setIsLoadingStories(false);
-    }
+  // Refs keep concurrent background streams isolated without stale closures.
+  const activeChatKeyRef = useRef(activeChatKey);
+  const activeConversationIdRef = useRef(activeConversationId);
+  const streamsRef = useRef(new Map());
+  const requestSeqRef = useRef(0);
+  const historyFetchSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeChatKeyRef.current = activeChatKey;
+  }, [activeChatKey]);
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  const setChatError = useCallback((chatKey, message) => {
+    setErrorByChat((prev) => {
+      if (!message) return removeKey(prev, chatKey);
+      return { ...prev, [chatKey]: message };
+    });
+  }, []);
+
+  const setChatStreamStatus = useCallback((chatKey, status) => {
+    setStreamStatusByChat((prev) => {
+      if (!status) return removeKey(prev, chatKey);
+      return { ...prev, [chatKey]: status };
+    });
   }, []);
 
   const loadConversations = useCallback(async () => {
@@ -86,38 +101,124 @@ function useChat() {
       const data = await listConversations();
       setConversations(Array.isArray(data?.results) ? data.results : []);
     } catch (requestError) {
-      setError(requestError.message || 'Unable to load conversations.');
+      setGlobalError(requestError.message || 'Unable to load conversations.');
     } finally {
       setIsLoadingConversations(false);
     }
   }, []);
 
-  const selectConversation = useCallback(async (conversationId, { silentNotFound = false } = {}) => {
-    if (!conversationId) return;
-    setError('');
-    setIsLoadingMessages(true);
-    setActiveConversationId(conversationId);
-    saveActiveConversationId(conversationId);
-    try {
-      const detail = await getConversation(conversationId);
-      const history = Array.isArray(detail?.messages) ? detail.messages : [];
-      setMessages(history.length > 0 ? history : [WELCOME_MESSAGE]);
-      setDuplicateWarnings([]);
-      loadStories(conversationId);
-    } catch (requestError) {
-      if (requestError.status === 404 && silentNotFound) {
-        setActiveConversationId(null);
-        saveActiveConversationId(null);
-        setMessages([WELCOME_MESSAGE]);
-        setStories([]);
-        setDuplicateWarnings([]);
-      } else {
-        setError(requestError.message || 'Unable to load conversation history.');
+  const cancelStreamForKey = useCallback(
+    (targetKey, { restoreMessages = true } = {}) => {
+      const entry = streamsRef.current.get(targetKey);
+      if (!entry) return;
+
+      streamsRef.current.delete(targetKey);
+      // Mark cancelled so any in-flight/late callbacks are ignored.
+      entry.cancelled = true;
+      entry.controller.abort();
+
+      if (entry.streamId) {
+        cancelMessageStream(entry.streamId).catch(() => {});
       }
-    } finally {
-      setIsLoadingMessages(false);
-    }
-  }, [loadStories]);
+
+      setChatStreamStatus(targetKey, null);
+      setChatError(targetKey, '');
+
+      if (restoreMessages) {
+        setMessagesByChat((prev) => {
+          const current = prev[targetKey] || [];
+          const cleaned = current.filter(
+            (msg) =>
+              msg.id !== entry.tempUserId &&
+              msg.id !== entry.realUserId &&
+              msg.id !== entry.tempAssistantId
+          );
+          return {
+            ...prev,
+            [targetKey]: cleaned.length > 0 ? cleaned : [WELCOME_MESSAGE],
+          };
+        });
+
+        if (entry.createdNewConversation && entry.conversationId) {
+          setConversations((prev) =>
+            prev.filter((item) => item.id !== entry.conversationId)
+          );
+        }
+
+        if (
+          entry.createdNewConversation &&
+          activeChatKeyRef.current === targetKey &&
+          entry.draftKey
+        ) {
+          setActiveConversationId(null);
+          activeConversationIdRef.current = null;
+          setActiveChatKey(entry.draftKey);
+          activeChatKeyRef.current = entry.draftKey;
+          saveActiveConversationId(null);
+        }
+      }
+    },
+    [setChatError, setChatStreamStatus]
+  );
+
+  const stopGeneration = useCallback(() => {
+    cancelStreamForKey(activeChatKeyRef.current, { restoreMessages: true });
+  }, [cancelStreamForKey]);
+
+  const selectConversation = useCallback(
+    async (conversationId, { silentNotFound = false } = {}) => {
+      if (!conversationId) return;
+
+      // Never cancel ongoing background generations when switching chats.
+      setGlobalError('');
+      setActiveConversationId(conversationId);
+      activeConversationIdRef.current = conversationId;
+      setActiveChatKey(conversationId);
+      activeChatKeyRef.current = conversationId;
+      saveActiveConversationId(conversationId);
+
+      // If this chat is actively streaming, display its live state immediately.
+      if (streamsRef.current.has(conversationId)) {
+        setIsLoadingMessages(false);
+        return;
+      }
+
+      const fetchId = ++historyFetchSeqRef.current;
+      setIsLoadingMessages(true);
+      try {
+        const detail = await getConversation(conversationId);
+        // Avoid overwriting a stream that started while history was fetching.
+        if (streamsRef.current.has(conversationId)) return;
+
+        const history = Array.isArray(detail?.messages) ? detail.messages : [];
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [conversationId]: history.length > 0 ? history : [WELCOME_MESSAGE],
+        }));
+      } catch (requestError) {
+        if (requestError.status === 404 && silentNotFound) {
+          if (activeConversationIdRef.current === conversationId) {
+            const freshDraft = createDraftKey();
+            setActiveConversationId(null);
+            activeConversationIdRef.current = null;
+            setActiveChatKey(freshDraft);
+            activeChatKeyRef.current = freshDraft;
+            saveActiveConversationId(null);
+          }
+        } else if (activeConversationIdRef.current === conversationId) {
+          setChatError(
+            conversationId,
+            requestError.message || 'Unable to load conversation history.'
+          );
+        }
+      } finally {
+        if (historyFetchSeqRef.current === fetchId) {
+          setIsLoadingMessages(false);
+        }
+      }
+    },
+    [setChatError]
+  );
 
   useEffect(() => {
     loadConversations();
@@ -131,249 +232,309 @@ function useChat() {
     }
   }, [loadConversations, selectConversation]);
 
+  // Cancel any remaining streams only on full hook unmount (e.g., logout).
+  useEffect(() => {
+    const activeStreams = streamsRef.current;
+    return () => {
+      for (const [, entry] of activeStreams.entries()) {
+        entry.cancelled = true;
+        entry.controller.abort();
+        if (entry.streamId) {
+          cancelMessageStream(entry.streamId).catch(() => {});
+        }
+      }
+      activeStreams.clear();
+    };
+  }, []);
+
   const startNewChat = useCallback(() => {
+    // Keep any ongoing chat generation running in the background.
+    const freshDraft = createDraftKey();
     setActiveConversationId(null);
+    activeConversationIdRef.current = null;
+    setActiveChatKey(freshDraft);
+    activeChatKeyRef.current = freshDraft;
     saveActiveConversationId(null);
-    setMessages([WELCOME_MESSAGE]);
-    setStories([]);
-    setDuplicateWarnings([]);
-    setStoriesError('');
-    setError('');
+    setGlobalError('');
   }, []);
 
   const renameConversation = useCallback(async (conversationId, newTitle) => {
     const trimmed = newTitle.trim();
     if (!trimmed) return;
-    setError('');
+    setGlobalError('');
     try {
       const updated = await updateConversation(conversationId, trimmed);
       setConversations((prev) =>
         prev.map((item) => (item.id === conversationId ? { ...item, ...updated } : item))
       );
     } catch (requestError) {
-      setError(requestError.message || 'Unable to rename conversation.');
+      setGlobalError(requestError.message || 'Unable to rename conversation.');
     }
   }, []);
 
-  const editMessage = useCallback(
-    async (messageId, content) => {
-      if (!activeConversationId || !messageId) {
-        throw new Error('Unable to save edit: no active conversation.');
-      }
-      const updated = await updateMessageContent(activeConversationId, messageId, content);
-      setMessages((prev) =>
-        prev.map((msg) => (msg.id === messageId ? { ...msg, ...updated } : msg))
-      );
-      setConversations((prev) => {
-        const target = prev.find((item) => item.id === activeConversationId);
-        if (!target) return prev;
-        const rest = prev.filter((item) => item.id !== activeConversationId);
-        return [target, ...rest];
-      });
-      return updated;
-    },
-    [activeConversationId]
-  );
-
   const removeConversation = useCallback(
     async (conversationId) => {
-      setError('');
+      setGlobalError('');
+      // Cancel only the deleted conversation's stream (if any).
+      cancelStreamForKey(conversationId, { restoreMessages: false });
       try {
         await deleteConversation(conversationId);
         setConversations((prev) => prev.filter((item) => item.id !== conversationId));
-        if (activeConversationId === conversationId) {
+        setMessagesByChat((prev) => removeKey(prev, conversationId));
+        setErrorByChat((prev) => removeKey(prev, conversationId));
+        if (activeConversationIdRef.current === conversationId) {
+          const freshDraft = createDraftKey();
           setActiveConversationId(null);
+          activeConversationIdRef.current = null;
+          setActiveChatKey(freshDraft);
+          activeChatKeyRef.current = freshDraft;
           saveActiveConversationId(null);
-          setMessages([WELCOME_MESSAGE]);
-          setStories([]);
-          setDuplicateWarnings([]);
-          setStoriesError('');
         }
       } catch (requestError) {
-        setError(requestError.message || 'Unable to delete conversation.');
+        setGlobalError(requestError.message || 'Unable to delete conversation.');
       }
     },
-    [activeConversationId]
+    [cancelStreamForKey]
   );
+
+  const editMessage = useCallback(async (messageId, content) => {
+    const targetConversationId = activeConversationIdRef.current;
+    if (!targetConversationId || !messageId) {
+      throw new Error('Unable to save edit: no active conversation.');
+    }
+    const updated = await updateMessageContent(targetConversationId, messageId, content);
+    setMessagesByChat((prev) => {
+      const list = prev[targetConversationId] || [];
+      return {
+        ...prev,
+        [targetConversationId]: list.map((msg) =>
+          msg.id === messageId ? { ...msg, ...updated } : msg
+        ),
+      };
+    });
+    setConversations((prev) => {
+      const target = prev.find((item) => item.id === targetConversationId);
+      if (!target) return prev;
+      const rest = prev.filter((item) => item.id !== targetConversationId);
+      return [target, ...rest];
+    });
+    return updated;
+  }, []);
 
   const handleSendMessage = useCallback(
     async (content) => {
       const trimmedContent = content.trim();
-      if (!trimmedContent || isLoading || isStreaming) return;
+      const startKey = activeChatKeyRef.current;
+      const startConversationId = activeConversationIdRef.current;
 
-      setError('');
+      // Block duplicate sends only in the SAME chat; other chats may run concurrently.
+      if (!trimmedContent || streamsRef.current.has(startKey)) return;
+
+      const requestId = ++requestSeqRef.current;
+      const controller = new AbortController();
       const tempUserId = `temp-user-${crypto.randomUUID()}`;
       const tempAssistantId = `temp-assistant-${crypto.randomUUID()}`;
-      let realUserId = tempUserId;
+      let streamKey = startKey;
       let assistantStarted = false;
 
-      setMessages((prev) => {
-        const cleaned = prev.filter((msg) => msg.id !== 'welcome');
-        return [
-          ...cleaned,
-          { id: tempUserId, role: 'user', content: trimmedContent },
-        ];
+      const entry = {
+        requestId,
+        controller,
+        streamId: null,
+        cancelled: false,
+        tempUserId,
+        realUserId: tempUserId,
+        tempAssistantId,
+        draftKey: startConversationId === null ? startKey : null,
+        conversationId: startConversationId,
+        createdNewConversation: startConversationId === null,
+      };
+      streamsRef.current.set(streamKey, entry);
+
+      const isCurrent = () =>
+        !entry.cancelled &&
+        streamsRef.current.get(streamKey)?.requestId === requestId &&
+        !controller.signal.aborted;
+
+      setGlobalError('');
+      setChatError(streamKey, '');
+      setChatStreamStatus(streamKey, 'loading');
+      setMessagesByChat((prev) => {
+        const existing = (prev[streamKey] || []).filter((msg) => msg.id !== 'welcome');
+        return {
+          ...prev,
+          [streamKey]: [
+            ...existing,
+            { id: tempUserId, role: 'user', content: trimmedContent },
+          ],
+        };
       });
-      setIsLoading(true);
-      setIsStreaming(false);
 
       try {
         await sendMessageStream({
           message: trimmedContent,
-          conversationId: activeConversationId,
+          conversationId: startConversationId,
+          signal: controller.signal,
           onStart: (event) => {
-            setActiveConversationId(event.conversation_id);
-            saveActiveConversationId(event.conversation_id);
+            if (!isCurrent()) return;
+
+            const realConversationId = event.conversation_id;
+            entry.streamId = event.stream_id || null;
+            entry.conversationId = realConversationId;
+
             if (event.user_message?.id) {
-              realUserId = event.user_message.id;
-              setMessages((prev) =>
-                prev.map((msg) => (msg.id === tempUserId ? event.user_message : msg))
-              );
+              entry.realUserId = event.user_message.id;
+            }
+
+            // Migrate a brand-new draft chat to its permanent DB UUID cleanly.
+            if (streamKey !== realConversationId) {
+              const oldKey = streamKey;
+              streamKey = realConversationId;
+              streamsRef.current.delete(oldKey);
+              streamsRef.current.set(realConversationId, entry);
+
+              setStreamStatusByChat((prev) => {
+                const next = removeKey(prev, oldKey);
+                return { ...next, [realConversationId]: prev[oldKey] || 'loading' };
+              });
+              setErrorByChat((prev) => removeKey(prev, oldKey));
+              setMessagesByChat((prev) => {
+                const oldList = prev[oldKey] || [];
+                const updatedList = event.user_message?.id
+                  ? oldList.map((msg) => (msg.id === tempUserId ? event.user_message : msg))
+                  : oldList;
+                const next = removeKey(prev, oldKey);
+                return { ...next, [realConversationId]: updatedList };
+              });
+
+              // Switch view only if the user is still looking at that draft chat.
+              if (activeChatKeyRef.current === oldKey) {
+                setActiveConversationId(realConversationId);
+                activeConversationIdRef.current = realConversationId;
+                setActiveChatKey(realConversationId);
+                activeChatKeyRef.current = realConversationId;
+                saveActiveConversationId(realConversationId);
+              }
+              loadConversations();
+            } else if (event.user_message?.id) {
+              setMessagesByChat((prev) => ({
+                ...prev,
+                [streamKey]: (prev[streamKey] || []).map((msg) =>
+                  msg.id === tempUserId ? event.user_message : msg
+                ),
+              }));
             }
           },
           onDelta: (chunk) => {
-            if (!chunk) return;
+            if (!chunk || !isCurrent()) return;
+            const targetKey = streamKey;
             if (!assistantStarted) {
               assistantStarted = true;
-              setIsLoading(false);
-              setIsStreaming(true);
-              setMessages((prev) => [
+              setChatStreamStatus(targetKey, 'streaming');
+              setMessagesByChat((prev) => ({
                 ...prev,
-                {
-                  id: tempAssistantId,
-                  role: 'assistant',
-                  content: chunk,
-                  isStreaming: true,
-                },
-              ]);
+                [targetKey]: [
+                  ...(prev[targetKey] || []),
+                  {
+                    id: tempAssistantId,
+                    role: 'assistant',
+                    content: chunk,
+                    isStreaming: true,
+                  },
+                ],
+              }));
             } else {
-              setMessages((prev) =>
-                prev.map((msg) =>
+              setMessagesByChat((prev) => ({
+                ...prev,
+                [targetKey]: (prev[targetKey] || []).map((msg) =>
                   msg.id === tempAssistantId
                     ? { ...msg, content: msg.content + chunk }
                     : msg
-                )
-              );
+                ),
+              }));
             }
           },
           onDone: (event) => {
-            setActiveConversationId(event.conversation_id);
-            saveActiveConversationId(event.conversation_id);
+            if (!isCurrent()) return;
+            const targetKey = event.conversation_id || streamKey;
             if (event.reply) {
-              setMessages((prev) => {
-                const hasTemp = prev.some((msg) => msg.id === tempAssistantId);
-                if (hasTemp) {
-                  return prev.map((msg) =>
-                    msg.id === tempAssistantId ? event.reply : msg
-                  );
-                }
-                return [...prev, event.reply];
+              setMessagesByChat((prev) => {
+                const list = prev[targetKey] || [];
+                const hasTemp = list.some((msg) => msg.id === tempAssistantId);
+                return {
+                  ...prev,
+                  [targetKey]: hasTemp
+                    ? list.map((msg) => (msg.id === tempAssistantId ? event.reply : msg))
+                    : [...list, event.reply],
+                };
               });
             }
           },
         });
-        await loadConversations();
+
+        if (isCurrent()) {
+          await loadConversations();
+        }
       } catch (requestError) {
-        setMessages((prev) => {
-          const reverted = prev.filter(
+        if (requestError?.name === 'AbortError' || !isCurrent()) {
+          return;
+        }
+        const targetKey = streamKey;
+        setMessagesByChat((prev) => {
+          const reverted = (prev[targetKey] || []).filter(
             (msg) =>
               msg.id !== tempUserId &&
-              msg.id !== realUserId &&
+              msg.id !== entry.realUserId &&
               msg.id !== tempAssistantId
           );
-          return reverted.length > 0 ? reverted : [WELCOME_MESSAGE];
+          return {
+            ...prev,
+            [targetKey]: reverted.length > 0 ? reverted : [WELCOME_MESSAGE],
+          };
         });
-        setError(
+        setChatError(
+          targetKey,
           requestError.message || 'Unable to generate a response. Please try again.'
         );
       } finally {
-        setIsLoading(false);
-        setIsStreaming(false);
+        if (streamsRef.current.get(streamKey)?.requestId === requestId) {
+          streamsRef.current.delete(streamKey);
+          setChatStreamStatus(streamKey, null);
+        }
       }
     },
-    [activeConversationId, isLoading, isStreaming, loadConversations]
+    [loadConversations, setChatError, setChatStreamStatus]
   );
 
-  const handleGenerateStories = useCallback(
-    async (requirements = '') => {
-      if (!activeConversationId) {
-        const message = 'Send a message first to create a conversation.';
-        setStoriesError(message);
-        throw new Error(message);
-      }
-      setIsGeneratingStories(true);
-      setStoriesError('');
-      try {
-        const data = await generateUserStories(activeConversationId, requirements);
-        const created = Array.isArray(data?.stories) ? data.stories : [];
-        const overlaps = Array.isArray(data?.duplicate_or_overlapping_stories)
-          ? data.duplicate_or_overlapping_stories
-          : [];
-        setStories((prev) => [...prev, ...created]);
-        setDuplicateWarnings(overlaps);
-        return created;
-      } catch (requestError) {
-        setStoriesError(requestError.message || 'Unable to generate user stories.');
-        throw requestError;
-      } finally {
-        setIsGeneratingStories(false);
-      }
-    },
-    [activeConversationId]
-  );
-
-  const handleRefineStory = useCallback(
-    async (storyId, feedback) => {
-      if (!activeConversationId || !storyId) {
-        throw new Error('Unable to refine story: no active conversation.');
-      }
-      setRefiningStoryId(storyId);
-      setStoriesError('');
-      try {
-        const updated = await refineUserStory(activeConversationId, storyId, feedback);
-        setStories((prev) =>
-          prev.map((item) => (item.id === storyId ? updated : item))
-        );
-        return updated;
-      } catch (requestError) {
-        setStoriesError(requestError.message || 'Unable to refine user story.');
-        throw requestError;
-      } finally {
-        setRefiningStoryId(null);
-      }
-    },
-    [activeConversationId]
-  );
-
-  const activeConversation = conversations.find((c) => c.id === activeConversationId) || null;
+  const activeConversation =
+    conversations.find((c) => c.id === activeConversationId) || null;
+  const messages = messagesByChat[activeChatKey] || [WELCOME_MESSAGE];
+  const activeStatus = streamStatusByChat[activeChatKey] || null;
+  const isLoading = activeStatus === 'loading';
+  const isStreaming = activeStatus === 'streaming';
+  const error = errorByChat[activeChatKey] || globalError;
+  const generatingChatIds = Object.keys(streamStatusByChat);
 
   return {
     conversations,
     activeConversation,
     activeConversationId,
+    generatingChatIds,
     messages,
-    stories,
-    duplicateWarnings,
-    isLoadingStories,
-    isGeneratingStories,
-    refiningStoryId,
-    storiesError,
     isLoading,
     isStreaming,
     isLoadingConversations,
     isLoadingMessages,
     error,
-    setError,
+    setError: setGlobalError,
     health,
     loadConversations,
-    loadStories,
     startNewChat,
     selectConversation,
     renameConversation,
     removeConversation,
     editMessage,
-    handleGenerateStories,
-    handleRefineStory,
+    stopGeneration,
     handleSendMessage,
   };
 }

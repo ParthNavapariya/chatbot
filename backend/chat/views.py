@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+import uuid
 
 from django.conf import settings
 from django.db import DatabaseError, close_old_connections, connection, transaction
@@ -50,6 +51,43 @@ STATE_FIELDS = [
 
 # Simple greetings on an idle chat do not need an extra AI analysis call.
 TRIVIAL_GREETINGS = {'hi', 'hello', 'hey', 'hii', 'thanks', 'thank you', 'bye', 'ok', 'okay'}
+
+# Tracks active streaming requests per user so Stop cancels only the owner's stream.
+_active_streams = {}
+_active_streams_lock = threading.Lock()
+
+
+def _register_stream(user_id):
+    stream_id = str(uuid.uuid4())
+    cancel_event = threading.Event()
+    with _active_streams_lock:
+        _active_streams[stream_id] = {'user_id': user_id, 'event': cancel_event}
+    return stream_id, cancel_event
+
+
+def _cancel_stream(stream_id, user_id):
+    with _active_streams_lock:
+        entry = _active_streams.get(stream_id)
+        if not entry or entry['user_id'] != user_id:
+            return False
+        entry['event'].set()
+        return True
+
+
+def _unregister_stream(stream_id):
+    with _active_streams_lock:
+        _active_streams.pop(stream_id, None)
+
+
+def _rollback_stream_rows(conversation, user_message, created_new):
+    """Safely delete uncommitted turn rows when streaming fails or is cancelled."""
+    try:
+        if created_new:
+            conversation.delete()
+        else:
+            user_message.delete()
+    except Exception:
+        logger.exception('Failed to roll back partial chat rows for conversation %s', conversation.id)
 
 
 # ---------------------------------------------------------------------------
@@ -493,69 +531,126 @@ class ChatMessageStreamView(APIView):
             content=user_text,
         )
 
-        # 3. Stream chunks back to the client in real time.
+        # 3. Register a per-user stream cancellation token and stream chunks in real time.
+        stream_id, cancel_event = _register_stream(request.user.id)
+
         def event_stream():
             chunks = []
-
-            yield _format_sse({
-                'type': 'start',
-                'conversation_id': str(conversation.id),
-                'user_message': MessageSerializer(user_message).data,
-            })
+            completed = False
 
             try:
-                for chunk in stream_chat_chunks(
-                    user_message=user_text,
-                    history=history,
-                    requirement_state=requirement_state,
-                ):
-                    chunks.append(chunk)
-                    yield _format_sse({'type': 'delta', 'text': chunk})
-            except AIServiceError as exc:
-                # Roll back partial DB rows when streaming fails.
-                if created_new:
-                    conversation.delete()
-                else:
-                    user_message.delete()
-
                 yield _format_sse({
-                    'type': 'error',
-                    'detail': str(exc) or 'AI service failed to stream a reply.',
+                    'type': 'start',
+                    'stream_id': stream_id,
+                    'conversation_id': str(conversation.id),
+                    'user_message': MessageSerializer(user_message).data,
                 })
-                return
 
-            # 4. Clean Markdown, save the full reply, and notify the client immediately.
-            full_reply = clean_markdown(''.join(chunks))
-            assistant_message = Message.objects.create(
-                conversation=conversation,
-                role=Message.Role.ASSISTANT,
-                content=full_reply,
-            )
-            conversation.save(update_fields=['updated_at'])
+                if cancel_event.is_set():
+                    _rollback_stream_rows(conversation, user_message, created_new)
+                    return
 
-            done_payload = _build_chat_payload(
-                conversation,
-                assistant_message,
-                conversation.pending_conflicts or [],
-            )
-            done_payload['type'] = 'done'
-            yield _format_sse(done_payload)
+                try:
+                    for chunk in stream_chat_chunks(
+                        user_message=user_text,
+                        history=history,
+                        requirement_state=requirement_state,
+                        cancel_event=cancel_event,
+                    ):
+                        if cancel_event.is_set():
+                            break
+                        chunks.append(chunk)
+                        yield _format_sse({'type': 'delta', 'text': chunk})
+                except AIServiceError as exc:
+                    if not cancel_event.is_set():
+                        _rollback_stream_rows(conversation, user_message, created_new)
+                        yield _format_sse({
+                            'type': 'error',
+                            'detail': str(exc) or 'AI service failed to stream a reply.',
+                        })
+                        return
 
-            # 5. Extract updated requirement state in the background (non-blocking).
-            if _should_analyze_in_background(user_text, requirement_state):
-                _run_background_state_update(
-                    conversation_id=conversation.id,
-                    assistant_message_id=assistant_message.id,
-                    user_text=user_text,
-                    full_reply=full_reply,
-                    history=history,
-                    requirement_state=requirement_state,
+                if cancel_event.is_set():
+                    _rollback_stream_rows(conversation, user_message, created_new)
+                    return
+
+                # 4. Clean Markdown, save the full reply, and notify the client immediately.
+                full_reply = clean_markdown(''.join(chunks))
+                if cancel_event.is_set():
+                    _rollback_stream_rows(conversation, user_message, created_new)
+                    return
+
+                # Guard against the user deleting this conversation while streaming.
+                if not Conversation.objects.filter(id=conversation.id).exists():
+                    return
+
+                assistant_message = Message.objects.create(
+                    conversation=conversation,
+                    role=Message.Role.ASSISTANT,
+                    content=full_reply,
                 )
+                conversation.save(update_fields=['updated_at'])
+                completed = True
+
+                done_payload = _build_chat_payload(
+                    conversation,
+                    assistant_message,
+                    conversation.pending_conflicts or [],
+                )
+                done_payload['type'] = 'done'
+                yield _format_sse(done_payload)
+
+                # 5. Extract updated requirement state in the background (non-blocking).
+                if _should_analyze_in_background(user_text, requirement_state):
+                    _run_background_state_update(
+                        conversation_id=conversation.id,
+                        assistant_message_id=assistant_message.id,
+                        user_text=user_text,
+                        full_reply=full_reply,
+                        history=history,
+                        requirement_state=requirement_state,
+                    )
+            except GeneratorExit:
+                # Client disconnected / aborted the fetch before completion.
+                cancel_event.set()
+                if not completed:
+                    _rollback_stream_rows(conversation, user_message, created_new)
+                raise
+            finally:
+                _unregister_stream(stream_id)
 
         response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
         response['Cache-Control'] = 'no-cache'
         response['X-Accel-Buffering'] = 'no'
         return response
+
+
+class ChatMessageStreamCancelView(APIView):
+    """Cancel an active AI streaming generation belonging to the authenticated user."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        raw_stream_id = request.data.get('stream_id') if isinstance(request.data, dict) else None
+        if not isinstance(raw_stream_id, str) or not raw_stream_id.strip():
+            return Response(
+                {'detail': 'A valid stream_id string is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            normalized_id = str(uuid.UUID(raw_stream_id.strip()))
+        except ValueError:
+            return Response(
+                {'detail': 'stream_id must be a valid UUID.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cancelled = _cancel_stream(normalized_id, request.user.id)
+        return Response(
+            {'stream_id': normalized_id, 'cancelled': cancelled},
+            status=status.HTTP_200_OK,
+        )
 
 
 # ---------------------------------------------------------------------------

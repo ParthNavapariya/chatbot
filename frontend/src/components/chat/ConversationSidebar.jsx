@@ -4,6 +4,7 @@ import { Check, MessageSquare, Pencil, Plus, Trash2, X } from 'lucide-react';
 function ConversationSidebar({
   conversations,
   activeConversationId,
+  generatingChatIds = [],
   isLoading,
   isOpen,
   onClose,
@@ -65,6 +66,7 @@ function ConversationSidebar({
           conversations.map((conversation) => {
             const isActive = conversation.id === activeConversationId;
             const isEditing = editingId === conversation.id;
+            const isGenerating = generatingChatIds.includes(conversation.id);
 
             return (
               <div
@@ -110,7 +112,14 @@ function ConversationSidebar({
                     <div className="conversation-meta">
                       <span className="conversation-title">{conversation.title}</span>
                       <span className="conversation-count">
-                        {conversation.message_count ?? 0} messages
+                        {isGenerating ? (
+                          <span className="generating-badge">
+                            <span className="generating-dot" aria-hidden="true" />
+                            Generating...
+                          </span>
+                        ) : (
+                          `${conversation.message_count ?? 0} messages`
+                        )}
                       </span>
                     </div>
 

@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    ChatMessageStreamCancelView,
     ChatMessageStreamView,
     ChatMessageView,
     ConversationDetailView,
@@ -38,4 +39,5 @@ urlpatterns = [
     ),
     path('messages/', ChatMessageView.as_view(), name='chat-message'),
     path('messages/stream/', ChatMessageStreamView.as_view(), name='chat-message-stream'),
+    path('messages/stream/cancel/', ChatMessageStreamCancelView.as_view(), name='chat-message-stream-cancel'),
 ]

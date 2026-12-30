@@ -1,14 +1,10 @@
-import { Bot, ListChecks, LogOut, Menu } from 'lucide-react';
+import { Bot, LogOut, Menu } from 'lucide-react';
 
 function ChatHeader({
   user,
   activeConversation,
   health,
-  storiesCount = 0,
-  storiesOpen = false,
-  hasActiveConversation = false,
   onToggleSidebar,
-  onToggleStories,
   onLogout,
 }) {
   return (
@@ -38,23 +34,6 @@ function ChatHeader({
       </div>
 
       <div className="header-right">
-        <button
-          type="button"
-          className={`stories-toggle-button ${storiesOpen ? 'active' : ''}`}
-          onClick={onToggleStories}
-          disabled={!hasActiveConversation}
-          aria-pressed={storiesOpen}
-          title={
-            hasActiveConversation
-              ? 'Open User Stories & Acceptance Criteria'
-              : 'Start a conversation first to generate user stories'
-          }
-        >
-          <ListChecks size={16} aria-hidden="true" />
-          <span>Stories</span>
-          {storiesCount > 0 && <span className="stories-count">{storiesCount}</span>}
-        </button>
-
         {user && (
           <div className="user-badge">
             <span>{user.username}</span>

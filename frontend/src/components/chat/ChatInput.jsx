@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Send } from 'lucide-react';
+import { Send, Square } from 'lucide-react';
 
-function ChatInput({ onSendMessage, isLoading }) {
+function ChatInput({ onSendMessage, onStopGeneration, isLoading }) {
   const [input, setInput] = useState('');
 
   function handleSubmit(event) {
@@ -23,7 +23,7 @@ function ChatInput({ onSendMessage, isLoading }) {
         type="text"
         className="chat-input"
         placeholder={
-          isLoading ? 'Generating response...' : 'Type your message...'
+          isLoading ? 'Generating response... Click Stop to cancel' : 'Type your message...'
         }
         aria-label="Type your message"
         value={input}
@@ -31,14 +31,26 @@ function ChatInput({ onSendMessage, isLoading }) {
         disabled={isLoading}
       />
 
-      <button
-        type="submit"
-        className="send-button"
-        disabled={!input.trim() || isLoading}
-        aria-label="Send message"
-      >
-        <Send size={20} aria-hidden="true" />
-      </button>
+      {isLoading ? (
+        <button
+          type="button"
+          className="stop-button"
+          onClick={onStopGeneration}
+          aria-label="Stop generating response"
+          title="Stop generating"
+        >
+          <Square size={16} fill="currentColor" aria-hidden="true" />
+        </button>
+      ) : (
+        <button
+          type="submit"
+          className="send-button"
+          disabled={!input.trim()}
+          aria-label="Send message"
+        >
+          <Send size={20} aria-hidden="true" />
+        </button>
+      )}
     </form>
   );
 }

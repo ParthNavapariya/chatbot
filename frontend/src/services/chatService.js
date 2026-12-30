@@ -45,29 +45,6 @@ export async function updateMessageContent(conversationId, messageId, content) {
   });
 }
 
-export async function listUserStories(conversationId) {
-  return apiRequest(`/api/chat/conversations/${conversationId}/stories/`);
-}
-
-export async function generateUserStories(conversationId, requirements = '') {
-  const trimmed = requirements.trim();
-  return apiRequest(`/api/chat/conversations/${conversationId}/stories/`, {
-    method: 'POST',
-    body: trimmed ? { requirements: trimmed } : {},
-  });
-}
-
-export async function getUserStory(conversationId, storyId) {
-  return apiRequest(`/api/chat/conversations/${conversationId}/stories/${storyId}/`);
-}
-
-export async function refineUserStory(conversationId, storyId, feedback) {
-  return apiRequest(`/api/chat/conversations/${conversationId}/stories/${storyId}/refine/`, {
-    method: 'POST',
-    body: { feedback: feedback.trim() },
-  });
-}
-
 export async function sendMessage({ message, conversationId = null }) {
   if (conversationId) {
     return apiRequest(`/api/chat/conversations/${conversationId}/messages/`, {
@@ -78,6 +55,14 @@ export async function sendMessage({ message, conversationId = null }) {
   return apiRequest('/api/chat/messages/', {
     method: 'POST',
     body: { message },
+  });
+}
+
+export async function cancelMessageStream(streamId) {
+  if (!streamId) return null;
+  return apiRequest('/api/chat/messages/stream/cancel/', {
+    method: 'POST',
+    body: { stream_id: streamId },
   });
 }
 
@@ -131,44 +116,76 @@ export async function sendMessageStream({
   let buffer = '';
   let finished = false;
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
+  const abortError = () => {
+    const err = new Error('Generation stopped.');
+    err.name = 'AbortError';
+    return err;
+  };
 
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split('\n\n');
-    buffer = events.pop() || '';
-
-    for (const rawEvent of events) {
-      const line = rawEvent
-        .split('\n')
-        .find((entry) => entry.startsWith('data:'));
-      if (!line) continue;
-
-      const jsonText = line.slice(5).trim();
-      if (!jsonText) continue;
-
-      let event;
-      try {
-        event = JSON.parse(jsonText);
-      } catch {
-        continue;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw abortError();
       }
 
-      if (event.type === 'start' && typeof onStart === 'function') {
-        onStart(event);
-      } else if (event.type === 'delta' && typeof onDelta === 'function') {
-        onDelta(event.text || '');
-      } else if (event.type === 'done') {
-        if (!event.reply?.id || typeof event.reply.content !== 'string') {
-          throw new Error('Incomplete response received. Please reload the conversation.');
+      const { value, done } = await reader.read();
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw abortError();
+      }
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+
+      for (const rawEvent of events) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw abortError();
         }
-        finished = true;
-        if (typeof onDone === 'function') onDone(event);
-      } else if (event.type === 'error') {
-        throw new Error(event.detail || 'AI streaming failed.');
+
+        const line = rawEvent
+          .split('\n')
+          .find((entry) => entry.startsWith('data:'));
+        if (!line) continue;
+
+        const jsonText = line.slice(5).trim();
+        if (!jsonText) continue;
+
+        let event;
+        try {
+          event = JSON.parse(jsonText);
+        } catch {
+          continue;
+        }
+
+        if (event.type === 'start' && typeof onStart === 'function') {
+          onStart(event);
+        } else if (event.type === 'delta' && typeof onDelta === 'function') {
+          onDelta(event.text || '');
+        } else if (event.type === 'done') {
+          if (!event.reply?.id || typeof event.reply.content !== 'string') {
+            throw new Error('Incomplete response received. Please reload the conversation.');
+          }
+          finished = true;
+          if (typeof onDone === 'function') onDone(event);
+        } else if (event.type === 'error') {
+          throw new Error(event.detail || 'AI streaming failed.');
+        }
       }
     }
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw abortError();
+    }
+    throw error;
+  }
+
+  if (signal?.aborted) {
+    throw abortError();
   }
 
   if (!finished) {

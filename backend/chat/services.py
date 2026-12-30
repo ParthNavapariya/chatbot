@@ -330,7 +330,10 @@ def _call_gemini(user_message, history=None, use_clarification=True, requirement
     return _to_chat_result(parsed, reply_text)
 
 
-def _stream_gemini(user_message, history=None, requirement_state=None):
+def _stream_gemini(user_message, history=None, requirement_state=None, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        return
+
     client = _get_gemini_client()
     request = _base_request(_format_history(user_message, history))
     request['stream'] = True
@@ -345,11 +348,14 @@ def _stream_gemini(user_message, history=None, requirement_state=None):
     if system_prompt:
         request['system_instruction'] = system_prompt
 
+    stream = None
     try:
         stream = client.interactions.create(**request)
         got_text = False
 
         for event in stream:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             if getattr(event, 'event_type', None) != 'step.delta':
                 continue
             delta = getattr(event, 'delta', None)
@@ -357,12 +363,25 @@ def _stream_gemini(user_message, history=None, requirement_state=None):
                 continue
             text = getattr(delta, 'text', '') or ''
             if text:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 got_text = True
                 yield text
     except AIServiceError:
         raise
     except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            return
         raise AIServiceError(f'Gemini streaming failed: {exc}') from exc
+    finally:
+        if stream is not None and hasattr(stream, 'close'):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        return
 
     if not got_text:
         raise AIServiceError('Gemini returned an empty stream.')
@@ -391,17 +410,19 @@ def generate_reply(user_message, history=None, requirement_state=None):
     return generate_chat_result(user_message, history, requirement_state).reply
 
 
-def stream_chat_chunks(user_message, history=None, requirement_state=None):
+def stream_chat_chunks(user_message, history=None, requirement_state=None, cancel_event=None):
     """Yield reply text chunks one by one for real-time SSE streaming."""
     provider = settings.AI_PROVIDER.lower().strip()
 
     if provider == 'gemini':
-        yield from _stream_gemini(user_message, history, requirement_state)
+        yield from _stream_gemini(user_message, history, requirement_state, cancel_event=cancel_event)
         return
 
     if provider == 'echo':
         words = _echo_text(user_message, history).split(' ')
         for index, word in enumerate(words):
+            if cancel_event is not None and cancel_event.is_set():
+                return
             yield word if index == len(words) - 1 else f'{word} '
         return
 

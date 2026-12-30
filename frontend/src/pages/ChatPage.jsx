@@ -5,7 +5,6 @@ import ConversationSidebar from '../components/chat/ConversationSidebar';
 import MessageList from '../components/chat/MessageList';
 import ChatInput from '../components/chat/ChatInput';
 import TypingIndicator from '../components/chat/TypingIndicator';
-import UserStoriesPanel from '../components/chat/UserStoriesPanel';
 import useChat from '../hooks/useChat';
 import '../styles/chat.css';
 
@@ -14,43 +13,25 @@ function ChatPage({ user, onLogout }) {
     conversations,
     activeConversation,
     activeConversationId,
+    generatingChatIds,
     messages,
-    stories,
-    duplicateWarnings,
-    isLoadingStories,
-    isGeneratingStories,
-    refiningStoryId,
-    storiesError,
     isLoading,
     isStreaming,
     isLoadingConversations,
     isLoadingMessages,
     error,
     health,
-    loadStories,
     startNewChat,
     selectConversation,
     renameConversation,
     removeConversation,
     editMessage,
-    handleGenerateStories,
-    handleRefineStory,
+    stopGeneration,
     handleSendMessage,
   } = useChat();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [storiesOpen, setStoriesOpen] = useState(false);
   const conversationRef = useRef(null);
-
-  function handleToggleStories() {
-    setStoriesOpen((prev) => {
-      const next = !prev;
-      if (next && activeConversationId) {
-        loadStories(activeConversationId);
-      }
-      return next;
-    });
-  }
 
   useEffect(() => {
     const container = conversationRef.current;
@@ -64,6 +45,7 @@ function ChatPage({ user, onLogout }) {
       <ConversationSidebar
         conversations={conversations}
         activeConversationId={activeConversationId}
+        generatingChatIds={generatingChatIds}
         isLoading={isLoadingConversations}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -78,11 +60,7 @@ function ChatPage({ user, onLogout }) {
           user={user}
           activeConversation={activeConversation}
           health={health}
-          storiesCount={stories.length}
-          storiesOpen={storiesOpen}
-          hasActiveConversation={Boolean(activeConversationId)}
           onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-          onToggleStories={handleToggleStories}
           onLogout={onLogout}
         />
 
@@ -110,24 +88,11 @@ function ChatPage({ user, onLogout }) {
         <footer className="chat-footer">
           <ChatInput
             onSendMessage={handleSendMessage}
+            onStopGeneration={stopGeneration}
             isLoading={isLoading || isStreaming}
           />
         </footer>
       </main>
-
-      <UserStoriesPanel
-        isOpen={storiesOpen}
-        stories={stories}
-        duplicateWarnings={duplicateWarnings}
-        isLoading={isLoadingStories}
-        isGenerating={isGeneratingStories}
-        refiningStoryId={refiningStoryId}
-        error={storiesError}
-        hasActiveConversation={Boolean(activeConversationId)}
-        onClose={() => setStoriesOpen(false)}
-        onGenerate={handleGenerateStories}
-        onRefine={handleRefineStory}
-      />
     </div>
   );
 }
