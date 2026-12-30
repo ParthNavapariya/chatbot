@@ -15,15 +15,19 @@ export function notifyUnauthorized() {
 
 export function getStoredToken() {
   try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem('chatToken') || '';
   } catch {
     return '';
   }
 }
 
-export function setStoredToken(token) {
+export function setStoredToken(token, guest = false) {
   try {
-    if (token) {
+    sessionStorage.removeItem('chatToken');
+    if (guest && token) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      sessionStorage.setItem('chatToken', token);
+    } else if (token) {
       localStorage.setItem(TOKEN_STORAGE_KEY, token);
     } else {
       localStorage.removeItem(TOKEN_STORAGE_KEY);

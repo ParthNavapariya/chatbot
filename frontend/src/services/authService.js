@@ -1,12 +1,12 @@
 import { apiRequest, clearStoredToken, setStoredToken } from './api';
 
-export async function registerUser({ username, password }) {
+export async function registerUser({ username, password }, guest = false) {
   const data = await apiRequest('/api/auth/register/', {
     method: 'POST',
     auth: false,
     body: { username, password },
   });
-  setStoredToken(data.token);
+  setStoredToken(data.token, guest);
   return data;
 }
 
