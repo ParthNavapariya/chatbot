@@ -1,7 +1,7 @@
 import { Bot, HelpCircle, User } from 'lucide-react';
 import AssistantResponse from './AssistantResponse';
 
-function ChatMessage({ message }) {
+function ChatMessage({ message, onEditMessage }) {
   const isUser = message.role === 'user';
   const showClarifications =
     !isUser &&
@@ -24,7 +24,11 @@ function ChatMessage({ message }) {
       </div>
 
       <div className="message-bubble">
-        {isUser ? <p>{message.content}</p> : <AssistantResponse message={message} />}
+        {isUser ? (
+          <p>{message.content}</p>
+        ) : (
+          <AssistantResponse message={message} onEditMessage={onEditMessage} />
+        )}
 
         {showClarifications && (
           <div className="clarification-box">

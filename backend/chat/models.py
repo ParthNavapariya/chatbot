@@ -67,3 +67,51 @@ class Message(models.Model):
 
     def __str__(self):
         return f'{self.role}: {self.content[:40]}'
+
+
+# Stores generated user stories, acceptance criteria, and refinement history.
+class UserStory(models.Model):
+    class Priority(models.TextChoices):
+        HIGH = 'high', 'High'
+        MEDIUM = 'medium', 'Medium'
+        LOW = 'low', 'Low'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation,
+        on_delete=models.CASCADE,
+        related_name='user_stories',
+    )
+    story_code = models.CharField(max_length=30)
+    epic = models.CharField(max_length=255)
+    user_story = models.TextField()
+    objective = models.TextField()
+    functional_requirements = models.JSONField(default=list, blank=True)
+    acceptance_criteria = models.JSONField(default=list, blank=True)
+    dependencies = models.JSONField(default=list, blank=True)
+    edge_cases = models.JSONField(default=list, blank=True)
+    negative_scenarios = models.JSONField(default=list, blank=True)
+    validation_requirements = models.JSONField(default=list, blank=True)
+    assumptions = models.JSONField(default=list, blank=True)
+    priority = models.CharField(
+        max_length=20,
+        choices=Priority.choices,
+        default=Priority.MEDIUM,
+    )
+    duplicate_warnings = models.JSONField(default=list, blank=True)
+    version = models.PositiveIntegerField(default=1)
+    refinement_history = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['created_at', 'story_code', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['conversation', 'story_code'],
+                name='unique_story_code_per_conversation',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.story_code}: {self.epic}'

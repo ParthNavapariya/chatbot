@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, useTransition } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Check, Copy, Pencil } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -24,12 +24,13 @@ const ResponseBody = memo(function ResponseBody({ content }) {
   );
 });
 
-function AssistantResponse({ message }) {
-  const [edit, setEdit] = useState(null);
+function AssistantResponse({ message, onEditMessage }) {
   const [draft, setDraft] = useState(null);
-  const [saving, startSaving] = useTransition();
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [saveState, setSaveState] = useState('');
   const [copyState, setCopyState] = useState('');
-  const content = edit ?? message.content ?? '';
+  const content = message.content ?? '';
   const editing = draft !== null;
 
   useEffect(() => {
@@ -37,6 +38,12 @@ function AssistantResponse({ message }) {
     const timer = setTimeout(() => setCopyState(''), 2000);
     return () => clearTimeout(timer);
   }, [copyState]);
+
+  useEffect(() => {
+    if (saveState !== 'Saved') return;
+    const timer = setTimeout(() => setSaveState(''), 2000);
+    return () => clearTimeout(timer);
+  }, [saveState]);
 
   async function copyResponse() {
     setCopyState('Copying…');
@@ -48,12 +55,19 @@ function AssistantResponse({ message }) {
     }
   }
 
-  function saveResponse() {
-    if (!draft.trim()) return;
-    startSaving(() => {
-      setEdit(draft);
+  async function saveResponse() {
+    if (!draft.trim() || saving) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await onEditMessage(message.id, draft);
       setDraft(null);
-    });
+      setSaveState('Saved');
+    } catch (requestError) {
+      setSaveError(requestError.message || 'Unable to save changes. Please try again.');
+    } finally {
+      setSaving(false);
+    }
   }
 
   if (editing) {
@@ -62,17 +76,28 @@ function AssistantResponse({ message }) {
         <textarea
           aria-label="Edit response Markdown"
           value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            if (saveError) setSaveError('');
+          }}
           disabled={saving}
           autoFocus
         />
-        <small>Local only. Switching chats or refreshing discards edits.</small>
         {!draft.trim() && <div role="alert">Response cannot be empty.</div>}
+        {saveError && <div role="alert">{saveError}</div>}
         <div className="response-actions">
           <button disabled={saving || !draft.trim()} onClick={saveResponse}>
             {saving ? 'Saving…' : 'Save'}
           </button>
-          <button disabled={saving} onClick={() => setDraft(null)}>Cancel</button>
+          <button
+            disabled={saving}
+            onClick={() => {
+              setSaveError('');
+              setDraft(null);
+            }}
+          >
+            Cancel
+          </button>
         </div>
       </div>
     );
@@ -86,8 +111,10 @@ function AssistantResponse({ message }) {
       {message.isStreaming && <span className="streaming-cursor" aria-hidden="true" />}
       {!message.isStreaming && message.id !== 'welcome' && (
         <div className="response-actions">
-          <button disabled={copying} onClick={() => {
+          <button disabled={copying || !onEditMessage} onClick={() => {
             setCopyState('');
+            setSaveState('');
+            setSaveError('');
             setDraft(content);
           }}>
             <Pencil size={14} aria-hidden="true" /> Edit
@@ -96,8 +123,7 @@ function AssistantResponse({ message }) {
             {copyState === 'Copied!' ? <Check size={14} /> : <Copy size={14} />}
             {copying ? copyState : 'Copy'}
           </button>
-          <small role="status">{!copying && copyState}</small>
-          {edit !== null && <small role="status">Saved locally for this view only</small>}
+          <small role="status">{!copying && (copyState || saveState)}</small>
         </div>
       )}
     </>

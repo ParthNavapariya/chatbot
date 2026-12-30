@@ -1,6 +1,6 @@
 import ChatMessage from './ChatMessage';
 
-function MessageList({ messages }) {
+function MessageList({ messages, onEditMessage }) {
   return (
     <div className="message-list">
       {/* Render a ChatMessage component for every message. */}
@@ -8,6 +8,7 @@ function MessageList({ messages }) {
         <ChatMessage
           key={message.id}
           message={message}
+          onEditMessage={onEditMessage}
         />
       ))}
     </div>

@@ -2,10 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   checkHealth,
   deleteConversation,
+  generateUserStories,
   getConversation,
   listConversations,
+  listUserStories,
+  refineUserStory,
   sendMessageStream,
   updateConversation,
+  updateMessageContent,
 } from '../services/chatService';
 
 const ACTIVE_CONVERSATION_KEY = 'chatbot_active_conversation_id';
@@ -50,6 +54,31 @@ function useChat() {
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [error, setError] = useState('');
   const [health, setHealth] = useState(null);
+  const [stories, setStories] = useState([]);
+  const [duplicateWarnings, setDuplicateWarnings] = useState([]);
+  const [isLoadingStories, setIsLoadingStories] = useState(false);
+  const [isGeneratingStories, setIsGeneratingStories] = useState(false);
+  const [refiningStoryId, setRefiningStoryId] = useState(null);
+  const [storiesError, setStoriesError] = useState('');
+
+  const loadStories = useCallback(async (conversationId) => {
+    if (!conversationId) {
+      setStories([]);
+      setDuplicateWarnings([]);
+      setStoriesError('');
+      return;
+    }
+    setIsLoadingStories(true);
+    setStoriesError('');
+    try {
+      const data = await listUserStories(conversationId);
+      setStories(Array.isArray(data?.stories) ? data.stories : []);
+    } catch (requestError) {
+      setStoriesError(requestError.message || 'Unable to load user stories.');
+    } finally {
+      setIsLoadingStories(false);
+    }
+  }, []);
 
   const loadConversations = useCallback(async () => {
     setIsLoadingConversations(true);
@@ -73,18 +102,22 @@ function useChat() {
       const detail = await getConversation(conversationId);
       const history = Array.isArray(detail?.messages) ? detail.messages : [];
       setMessages(history.length > 0 ? history : [WELCOME_MESSAGE]);
+      setDuplicateWarnings([]);
+      loadStories(conversationId);
     } catch (requestError) {
       if (requestError.status === 404 && silentNotFound) {
         setActiveConversationId(null);
         saveActiveConversationId(null);
         setMessages([WELCOME_MESSAGE]);
+        setStories([]);
+        setDuplicateWarnings([]);
       } else {
         setError(requestError.message || 'Unable to load conversation history.');
       }
     } finally {
       setIsLoadingMessages(false);
     }
-  }, []);
+  }, [loadStories]);
 
   useEffect(() => {
     loadConversations();
@@ -102,6 +135,9 @@ function useChat() {
     setActiveConversationId(null);
     saveActiveConversationId(null);
     setMessages([WELCOME_MESSAGE]);
+    setStories([]);
+    setDuplicateWarnings([]);
+    setStoriesError('');
     setError('');
   }, []);
 
@@ -119,6 +155,26 @@ function useChat() {
     }
   }, []);
 
+  const editMessage = useCallback(
+    async (messageId, content) => {
+      if (!activeConversationId || !messageId) {
+        throw new Error('Unable to save edit: no active conversation.');
+      }
+      const updated = await updateMessageContent(activeConversationId, messageId, content);
+      setMessages((prev) =>
+        prev.map((msg) => (msg.id === messageId ? { ...msg, ...updated } : msg))
+      );
+      setConversations((prev) => {
+        const target = prev.find((item) => item.id === activeConversationId);
+        if (!target) return prev;
+        const rest = prev.filter((item) => item.id !== activeConversationId);
+        return [target, ...rest];
+      });
+      return updated;
+    },
+    [activeConversationId]
+  );
+
   const removeConversation = useCallback(
     async (conversationId) => {
       setError('');
@@ -129,6 +185,9 @@ function useChat() {
           setActiveConversationId(null);
           saveActiveConversationId(null);
           setMessages([WELCOME_MESSAGE]);
+          setStories([]);
+          setDuplicateWarnings([]);
+          setStoriesError('');
         }
       } catch (requestError) {
         setError(requestError.message || 'Unable to delete conversation.');
@@ -235,6 +294,57 @@ function useChat() {
     [activeConversationId, isLoading, isStreaming, loadConversations]
   );
 
+  const handleGenerateStories = useCallback(
+    async (requirements = '') => {
+      if (!activeConversationId) {
+        const message = 'Send a message first to create a conversation.';
+        setStoriesError(message);
+        throw new Error(message);
+      }
+      setIsGeneratingStories(true);
+      setStoriesError('');
+      try {
+        const data = await generateUserStories(activeConversationId, requirements);
+        const created = Array.isArray(data?.stories) ? data.stories : [];
+        const overlaps = Array.isArray(data?.duplicate_or_overlapping_stories)
+          ? data.duplicate_or_overlapping_stories
+          : [];
+        setStories((prev) => [...prev, ...created]);
+        setDuplicateWarnings(overlaps);
+        return created;
+      } catch (requestError) {
+        setStoriesError(requestError.message || 'Unable to generate user stories.');
+        throw requestError;
+      } finally {
+        setIsGeneratingStories(false);
+      }
+    },
+    [activeConversationId]
+  );
+
+  const handleRefineStory = useCallback(
+    async (storyId, feedback) => {
+      if (!activeConversationId || !storyId) {
+        throw new Error('Unable to refine story: no active conversation.');
+      }
+      setRefiningStoryId(storyId);
+      setStoriesError('');
+      try {
+        const updated = await refineUserStory(activeConversationId, storyId, feedback);
+        setStories((prev) =>
+          prev.map((item) => (item.id === storyId ? updated : item))
+        );
+        return updated;
+      } catch (requestError) {
+        setStoriesError(requestError.message || 'Unable to refine user story.');
+        throw requestError;
+      } finally {
+        setRefiningStoryId(null);
+      }
+    },
+    [activeConversationId]
+  );
+
   const activeConversation = conversations.find((c) => c.id === activeConversationId) || null;
 
   return {
@@ -242,6 +352,12 @@ function useChat() {
     activeConversation,
     activeConversationId,
     messages,
+    stories,
+    duplicateWarnings,
+    isLoadingStories,
+    isGeneratingStories,
+    refiningStoryId,
+    storiesError,
     isLoading,
     isStreaming,
     isLoadingConversations,
@@ -250,10 +366,14 @@ function useChat() {
     setError,
     health,
     loadConversations,
+    loadStories,
     startNewChat,
     selectConversation,
     renameConversation,
     removeConversation,
+    editMessage,
+    handleGenerateStories,
+    handleRefineStory,
     handleSendMessage,
   };
 }

@@ -38,6 +38,36 @@ export async function getConversationMessages(conversationId, page = 1) {
   return apiRequest(`/api/chat/conversations/${conversationId}/messages/?page=${page}`);
 }
 
+export async function updateMessageContent(conversationId, messageId, content) {
+  return apiRequest(`/api/chat/conversations/${conversationId}/messages/${messageId}/`, {
+    method: 'PATCH',
+    body: { content },
+  });
+}
+
+export async function listUserStories(conversationId) {
+  return apiRequest(`/api/chat/conversations/${conversationId}/stories/`);
+}
+
+export async function generateUserStories(conversationId, requirements = '') {
+  const trimmed = requirements.trim();
+  return apiRequest(`/api/chat/conversations/${conversationId}/stories/`, {
+    method: 'POST',
+    body: trimmed ? { requirements: trimmed } : {},
+  });
+}
+
+export async function getUserStory(conversationId, storyId) {
+  return apiRequest(`/api/chat/conversations/${conversationId}/stories/${storyId}/`);
+}
+
+export async function refineUserStory(conversationId, storyId, feedback) {
+  return apiRequest(`/api/chat/conversations/${conversationId}/stories/${storyId}/refine/`, {
+    method: 'POST',
+    body: { feedback: feedback.trim() },
+  });
+}
+
 export async function sendMessage({ message, conversationId = null }) {
   if (conversationId) {
     return apiRequest(`/api/chat/conversations/${conversationId}/messages/`, {

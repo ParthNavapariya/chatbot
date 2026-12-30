@@ -6,12 +6,36 @@ from .views import (
     ConversationDetailView,
     ConversationListCreateView,
     ConversationMessagesView,
+    MessageDetailUpdateView,
+    UserStoryDetailView,
+    UserStoryListGenerateView,
+    UserStoryRefineView,
 )
 
 urlpatterns = [
     path('conversations/', ConversationListCreateView.as_view(), name='conversation-list-create'),
     path('conversations/<uuid:pk>/', ConversationDetailView.as_view(), name='conversation-detail'),
     path('conversations/<uuid:pk>/messages/', ConversationMessagesView.as_view(), name='conversation-messages'),
+    path(
+        'conversations/<uuid:conversation_id>/messages/<uuid:pk>/',
+        MessageDetailUpdateView.as_view(),
+        name='conversation-message-detail',
+    ),
+    path(
+        'conversations/<uuid:conversation_id>/stories/',
+        UserStoryListGenerateView.as_view(),
+        name='conversation-story-list-generate',
+    ),
+    path(
+        'conversations/<uuid:conversation_id>/stories/<uuid:pk>/',
+        UserStoryDetailView.as_view(),
+        name='conversation-story-detail',
+    ),
+    path(
+        'conversations/<uuid:conversation_id>/stories/<uuid:pk>/refine/',
+        UserStoryRefineView.as_view(),
+        name='conversation-story-refine',
+    ),
     path('messages/', ChatMessageView.as_view(), name='chat-message'),
     path('messages/stream/', ChatMessageStreamView.as_view(), name='chat-message-stream'),
 ]

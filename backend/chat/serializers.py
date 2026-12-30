@@ -1,7 +1,7 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Conversation, Message
+from .models import Conversation, Message, UserStory
 
 User = get_user_model()
 
@@ -120,3 +120,92 @@ class ChatRequestSerializer(serializers.Serializer):
         max_length=10000,
     )
     conversation_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+# Validates updates to an AI-generated requirement message while preserving Markdown.
+class MessageContentUpdateSerializer(serializers.Serializer):
+    content = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        trim_whitespace=False,
+        max_length=100000,
+    )
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError({'content': 'Invalid request body; expected a JSON object.'})
+        if 'content' in data and not isinstance(data['content'], str):
+            raise serializers.ValidationError({'content': 'Content must be a string.'})
+        return super().to_internal_value(data)
+
+    def validate_content(self, value):
+        normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+        if not normalized.strip():
+            raise serializers.ValidationError('Content cannot be blank or whitespace only.')
+        return normalized
+
+    def update(self, instance, validated_data):
+        instance.content = validated_data['content']
+        instance.save(update_fields=['content'])
+        return instance
+
+
+# Serializes a saved UserStory with acceptance criteria and refinement history.
+class UserStorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserStory
+        fields = [
+            'id',
+            'story_code',
+            'epic',
+            'user_story',
+            'objective',
+            'functional_requirements',
+            'acceptance_criteria',
+            'dependencies',
+            'edge_cases',
+            'negative_scenarios',
+            'validation_requirements',
+            'assumptions',
+            'priority',
+            'duplicate_warnings',
+            'version',
+            'refinement_history',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+
+# Validates input for generating user stories from business requirements.
+class UserStoryGenerateSerializer(serializers.Serializer):
+    requirements = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        trim_whitespace=True,
+        max_length=50000,
+    )
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError({'requirements': 'Invalid request body; expected a JSON object.'})
+        if 'requirements' in data and data['requirements'] is not None and not isinstance(data['requirements'], str):
+            raise serializers.ValidationError({'requirements': 'Requirements must be a string.'})
+        return super().to_internal_value(data)
+
+
+# Validates stakeholder feedback for refining an existing user story.
+class UserStoryRefineSerializer(serializers.Serializer):
+    feedback = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        max_length=5000,
+    )
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError({'feedback': 'Invalid request body; expected a JSON object.'})
+        if 'feedback' in data and not isinstance(data['feedback'], str):
+            raise serializers.ValidationError({'feedback': 'Feedback must be a string.'})
+        return super().to_internal_value(data)

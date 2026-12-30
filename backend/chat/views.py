@@ -1,52 +1,89 @@
 import json
+import logging
+import threading
 
 from django.conf import settings
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.db.models import Count
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.serializers import AuthTokenSerializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Conversation, Message
+from .markdown_utils import clean_markdown
+from .models import Conversation, Message, UserStory
 from .serializers import (
     ChatRequestSerializer,
     ConversationDetailSerializer,
     ConversationSerializer,
+    MessageContentUpdateSerializer,
     MessageSerializer,
     RegisterSerializer,
     UserSerializer,
+    UserStoryGenerateSerializer,
+    UserStoryRefineSerializer,
+    UserStorySerializer,
 )
 from .services import (
     AIServiceError,
     analyze_requirement_state,
     generate_chat_result,
+    generate_user_stories,
+    refine_user_story,
     stream_chat_chunks,
 )
 
+logger = logging.getLogger(__name__)
+
+# Fields updated whenever requirement clarification state changes.
+STATE_FIELDS = [
+    'requirement_status',
+    'requirement_summary',
+    'missing_fields',
+    'pending_conflicts',
+    'updated_at',
+]
+
+# Simple greetings on an idle chat do not need an extra AI analysis call.
+TRIVIAL_GREETINGS = {'hi', 'hello', 'hey', 'hii', 'thanks', 'thank you', 'bye', 'ok', 'okay'}
+
 
 # ---------------------------------------------------------------------------
-# Helper functions
+# 1. Conversation & requirement helpers
 # ---------------------------------------------------------------------------
+
+def _get_or_create_conversation(user, user_text, conversation_id=None):
+    """Fetch an existing chat owned by the user, or create a new one."""
+    if conversation_id:
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=user)
+        return conversation, False
+
+    title = user_text[:60] if len(user_text) <= 60 else f'{user_text[:57]}...'
+    conversation = Conversation.objects.create(user=user, title=title)
+    return conversation, True
+
 
 def _get_recent_history(conversation):
-    """Return the last N messages of a conversation in oldest-to-newest order."""
+    """Return the last N messages in oldest-to-newest order."""
     limit = max(int(getattr(settings, 'AI_MAX_HISTORY_MESSAGES', 20)), 0)
     if limit == 0:
         return []
 
     recent = list(
-        conversation.messages.order_by('-created_at', '-id').values('role', 'content')[:limit]
+        conversation.messages
+        .order_by('-created_at', '-id')
+        .values('role', 'content')[:limit]
     )
     recent.reverse()
     return recent
 
 
 def _get_requirement_state(conversation):
-    """Collect current requirement state, pending conflicts, and last asked questions."""
+    """Build the requirement state dict passed to the AI on every turn."""
     last_assistant = (
         conversation.messages
         .filter(role=Message.Role.ASSISTANT)
@@ -70,16 +107,16 @@ def _get_requirement_state(conversation):
 
 def _apply_requirement_state(conversation, result):
     """
-    Update the conversation's requirement state safely.
+    Save the updated requirement state safely on the conversation.
 
-    - If there are unresolved conflicts, keep the old summary (no silent overwrite).
-    - If conflicts are resolved, merge new changes while keeping confirmed details.
-    - Keep status as 'clarifying' until both conflicts and missing_fields are empty.
+    - Unresolved conflict: keep the old summary (do not overwrite silently).
+    - Conflict resolved: merge new values while keeping confirmed details.
+    - Stay in 'clarifying' until both conflicts and missing_fields are empty.
     """
     conflicts = list(getattr(result, 'conflicts', None) or [])
     missing_fields = list(result.missing_fields or [])
 
-    is_active_requirement = (
+    is_active = (
         result.is_requirement_request
         or conversation.requirement_status == Conversation.RequirementStatus.CLARIFYING
         or bool(result.needs_clarification)
@@ -88,25 +125,17 @@ def _apply_requirement_state(conversation, result):
         or bool(conversation.pending_conflicts)
     )
 
-    if not is_active_requirement:
-        conversation.save(
-            update_fields=[
-                'requirement_status',
-                'requirement_summary',
-                'missing_fields',
-                'pending_conflicts',
-                'updated_at',
-            ]
-        )
+    if not is_active:
+        conversation.save(update_fields=STATE_FIELDS)
         return False, [], []
 
     if conflicts:
         # Keep old confirmed requirements until the user resolves the conflict.
         conversation.pending_conflicts = conflicts
     else:
-        merged_summary = dict(conversation.requirement_summary or {})
-        merged_summary.update(result.collected_requirements or {})
-        conversation.requirement_summary = merged_summary
+        updated_summary = dict(conversation.requirement_summary or {})
+        updated_summary.update(result.collected_requirements or {})
+        conversation.requirement_summary = updated_summary
         conversation.pending_conflicts = []
 
     if conflicts or missing_fields or result.needs_clarification:
@@ -121,31 +150,25 @@ def _apply_requirement_state(conversation, result):
         needs_clarification = False
         questions = []
 
-    conversation.save(
-        update_fields=[
-            'requirement_status',
-            'requirement_summary',
-            'missing_fields',
-            'pending_conflicts',
-            'updated_at',
-        ]
-    )
+    conversation.save(update_fields=STATE_FIELDS)
     return needs_clarification, questions, conflicts
 
 
-def _get_or_create_conversation(user, user_text, conversation_id=None):
-    """Fetch an existing conversation owned by the user, or create a new one."""
-    if conversation_id:
-        conversation = get_object_or_404(Conversation, id=conversation_id, user=user)
-        return conversation, False
+# ---------------------------------------------------------------------------
+# 2. Response & streaming helpers
+# ---------------------------------------------------------------------------
 
-    title = user_text[:60] if len(user_text) <= 60 else f'{user_text[:57]}...'
-    conversation = Conversation.objects.create(user=user, title=title)
-    return conversation, True
+def _auth_response(user, http_status):
+    """Create or fetch an auth token and return the standard auth response."""
+    token, _ = Token.objects.get_or_create(user=user)
+    return Response(
+        {'token': token.key, 'user': UserSerializer(user).data},
+        status=http_status,
+    )
 
 
 def _build_chat_payload(conversation, assistant_message, conflicts, user_message=None):
-    """Build the standard JSON payload returned by chat and streaming endpoints."""
+    """Build the standard JSON payload for normal and streaming chat responses."""
     payload = {
         'conversation_id': str(conversation.id),
         'requirement_status': conversation.requirement_status,
@@ -161,44 +184,87 @@ def _build_chat_payload(conversation, assistant_message, conflicts, user_message
     return payload
 
 
-def _auth_response(user, http_status):
-    """Create/fetch an auth token and return the standard auth response."""
-    token, _ = Token.objects.get_or_create(user=user)
-    return Response(
-        {'token': token.key, 'user': UserSerializer(user).data},
-        status=http_status,
-    )
-
-
 def _format_sse(payload):
-    """Format a Python dict as a Server-Sent Event (SSE) message."""
+    """Format a dict as a single Server-Sent Event (SSE) line."""
     return f'data: {json.dumps(payload)}\n\n'
 
 
+def _should_analyze_in_background(user_text, requirement_state):
+    """Return True if we should extract requirement state after streaming finishes."""
+    if not getattr(settings, 'AI_CLARIFICATION_ENABLED', True):
+        return False
+    if settings.AI_PROVIDER.lower().strip() != 'gemini':
+        return False
+
+    is_idle = requirement_state.get('requirement_status', 'idle') == 'idle'
+    has_conflicts = bool(requirement_state.get('pending_conflicts'))
+    cleaned = user_text.strip().lower().rstrip('!.?')
+
+    return not (is_idle and not has_conflicts and cleaned in TRIVIAL_GREETINGS)
+
+
+def _run_background_state_update(
+    conversation_id,
+    assistant_message_id,
+    user_text,
+    full_reply,
+    history,
+    requirement_state,
+):
+    """Update requirement state & clarification metadata without slowing down the stream."""
+    def worker():
+        close_old_connections()
+        try:
+            result = analyze_requirement_state(
+                user_message=user_text,
+                assistant_reply=full_reply,
+                history=history,
+                requirement_state=requirement_state,
+            )
+            conversation = Conversation.objects.get(id=conversation_id)
+            needs_clarification, questions, _ = _apply_requirement_state(conversation, result)
+            Message.objects.filter(id=assistant_message_id).update(
+                needs_clarification=needs_clarification,
+                clarification_questions=questions,
+            )
+        except Exception:
+            logger.exception(
+                'Background requirement state update failed for conversation %s',
+                conversation_id,
+            )
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def _process_chat_message(user, user_text, conversation_id=None):
-    """Handle a normal (non-streaming) chat message inside a DB transaction."""
+    """Process a normal (non-streaming) chat message inside a single DB transaction."""
     try:
         with transaction.atomic():
+            # 1. Load chat, recent history, and current requirement state.
             conversation, _ = _get_or_create_conversation(user, user_text, conversation_id)
             history = _get_recent_history(conversation)
             requirement_state = _get_requirement_state(conversation)
 
+            # 2. Save the user's message.
             user_message = Message.objects.create(
                 conversation=conversation,
                 role=Message.Role.USER,
                 content=user_text,
             )
 
+            # 3. Call the AI and update requirement state safely.
             result = generate_chat_result(
                 user_message=user_text,
                 history=history,
                 requirement_state=requirement_state,
             )
-
             needs_clarification, questions, conflicts = _apply_requirement_state(
                 conversation, result
             )
 
+            # 4. Save the assistant's reply.
             assistant_message = Message.objects.create(
                 conversation=conversation,
                 role=Message.Role.ASSISTANT,
@@ -213,15 +279,16 @@ def _process_chat_message(user, user_text, conversation_id=None):
         )
         return error_response, None
 
-    payload = _build_chat_payload(conversation, assistant_message, conflicts, user_message)
-    return None, payload
+    return None, _build_chat_payload(conversation, assistant_message, conflicts, user_message)
 
 
 # ---------------------------------------------------------------------------
-# Health & authentication views
+# 3. Health & auth views
 # ---------------------------------------------------------------------------
 
 class HealthCheckView(APIView):
+    """Check if the API server and PostgreSQL database are healthy."""
+
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
@@ -238,7 +305,7 @@ class HealthCheckView(APIView):
 
         return Response(
             {
-                'status': 'ok' if db_status == 'ok' else 'error',
+                'status': db_status,
                 'service': 'chatbot-api',
                 'database': db_status,
                 'ai_provider': settings.AI_PROVIDER,
@@ -248,16 +315,19 @@ class HealthCheckView(APIView):
 
 
 class RegisterView(APIView):
+    """Create a new user account and return an auth token."""
+
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        return _auth_response(user, status.HTTP_201_CREATED)
+        return _auth_response(serializer.save(), status.HTTP_201_CREATED)
 
 
 class LoginView(APIView):
+    """Log in with username & password and return an auth token."""
+
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
@@ -267,6 +337,8 @@ class LoginView(APIView):
 
 
 class MeView(APIView):
+    """Return details of the currently logged-in user."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
@@ -274,11 +346,11 @@ class MeView(APIView):
 
 
 # ---------------------------------------------------------------------------
-# Conversation views
+# 4. Conversation views
 # ---------------------------------------------------------------------------
 
 class ConversationListCreateView(generics.ListCreateAPIView):
-    """List the logged-in user's conversations or create a new one."""
+    """List the logged-in user's chats or create a new chat."""
 
     serializer_class = ConversationSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -296,7 +368,7 @@ class ConversationListCreateView(generics.ListCreateAPIView):
 
 
 class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """Open, rename, or delete one of the logged-in user's conversations."""
+    """Open, rename, or delete a specific chat belonging to the user."""
 
     serializer_class = ConversationDetailSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -311,7 +383,7 @@ class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 
 class ConversationMessagesView(generics.ListAPIView):
-    """Get messages in chronological order or send a message to a specific chat."""
+    """List messages in oldest-to-newest order or send a message to this chat."""
 
     serializer_class = MessageSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -338,12 +410,46 @@ class ConversationMessagesView(generics.ListAPIView):
         return Response(payload, status=status.HTTP_201_CREATED)
 
 
+class MessageDetailUpdateView(generics.RetrieveUpdateAPIView):
+    """Retrieve or edit an AI-generated requirement message owned by the user."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return Message.objects.select_related('conversation').filter(
+            conversation_id=self.kwargs['conversation_id'],
+            conversation__user=self.request.user,
+        )
+
+    def get_serializer_class(self):
+        if self.request.method in ('PUT', 'PATCH'):
+            return MessageContentUpdateSerializer
+        return MessageSerializer
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.role != Message.Role.ASSISTANT:
+            return Response(
+                {'detail': 'Only AI-generated assistant messages can be edited.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = self.get_serializer(instance, data=request.data, partial=False)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            message = serializer.save()
+            message.conversation.save(update_fields=['updated_at'])
+
+        return Response(MessageSerializer(message).data, status=status.HTTP_200_OK)
+
+
 # ---------------------------------------------------------------------------
-# Chat message views (normal & SSE streaming)
+# 5. Chat message views (normal & SSE streaming)
 # ---------------------------------------------------------------------------
 
 class ChatMessageView(APIView):
-    """Send a chat message; creates a new conversation if conversation_id is omitted."""
+    """Send a message; creates a new conversation if conversation_id is not provided."""
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -362,7 +468,7 @@ class ChatMessageView(APIView):
 
 
 class ChatMessageStreamView(APIView):
-    """Stream AI reply chunks over SSE, update requirement state, and save messages."""
+    """Stream AI reply chunks over SSE immediately and update state in the background."""
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -373,18 +479,21 @@ class ChatMessageStreamView(APIView):
         user_text = serializer.validated_data['message']
         conversation_id = serializer.validated_data.get('conversation_id')
 
+        # 1. Load chat, recent history, and current requirement state.
         conversation, created_new = _get_or_create_conversation(
             request.user, user_text, conversation_id
         )
         history = _get_recent_history(conversation)
         requirement_state = _get_requirement_state(conversation)
 
+        # 2. Save the user's message right away.
         user_message = Message.objects.create(
             conversation=conversation,
             role=Message.Role.USER,
             content=user_text,
         )
 
+        # 3. Stream chunks back to the client in real time.
         def event_stream():
             chunks = []
 
@@ -415,31 +524,217 @@ class ChatMessageStreamView(APIView):
                 })
                 return
 
-            full_reply = ''.join(chunks).strip()
-
-            state_result = analyze_requirement_state(
-                user_message=user_text,
-                assistant_reply=full_reply,
-                history=history,
-                requirement_state=requirement_state,
-            )
-            needs_clarification, questions, conflicts = _apply_requirement_state(
-                conversation, state_result
-            )
-
+            # 4. Clean Markdown, save the full reply, and notify the client immediately.
+            full_reply = clean_markdown(''.join(chunks))
             assistant_message = Message.objects.create(
                 conversation=conversation,
                 role=Message.Role.ASSISTANT,
                 content=full_reply,
-                needs_clarification=needs_clarification,
-                clarification_questions=questions,
             )
+            conversation.save(update_fields=['updated_at'])
 
-            done_payload = _build_chat_payload(conversation, assistant_message, conflicts)
+            done_payload = _build_chat_payload(
+                conversation,
+                assistant_message,
+                conversation.pending_conflicts or [],
+            )
             done_payload['type'] = 'done'
             yield _format_sse(done_payload)
+
+            # 5. Extract updated requirement state in the background (non-blocking).
+            if _should_analyze_in_background(user_text, requirement_state):
+                _run_background_state_update(
+                    conversation_id=conversation.id,
+                    assistant_message_id=assistant_message.id,
+                    user_text=user_text,
+                    full_reply=full_reply,
+                    history=history,
+                    requirement_state=requirement_state,
+                )
 
         response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
         response['Cache-Control'] = 'no-cache'
         response['X-Accel-Buffering'] = 'no'
         return response
+
+
+# ---------------------------------------------------------------------------
+# 6. User story & acceptance criteria views
+# ---------------------------------------------------------------------------
+
+def _story_snapshot(story):
+    """Build a JSON-safe snapshot of a UserStory for AI context and history."""
+    return {
+        'story_code': story.story_code,
+        'epic': story.epic,
+        'user_story': story.user_story,
+        'objective': story.objective,
+        'functional_requirements': list(story.functional_requirements or []),
+        'acceptance_criteria': list(story.acceptance_criteria or []),
+        'dependencies': list(story.dependencies or []),
+        'edge_cases': list(story.edge_cases or []),
+        'negative_scenarios': list(story.negative_scenarios or []),
+        'validation_requirements': list(story.validation_requirements or []),
+        'assumptions': list(story.assumptions or []),
+        'priority': story.priority,
+        'duplicate_warnings': list(story.duplicate_warnings or []),
+    }
+
+
+def _collect_conversation_requirements(conversation):
+    """Fall back to saved requirement summary or latest assistant reply when body is blank."""
+    parts = []
+    if conversation.requirement_summary:
+        parts.append(json.dumps(conversation.requirement_summary, ensure_ascii=False))
+
+    last_assistant = (
+        conversation.messages
+        .filter(role=Message.Role.ASSISTANT)
+        .order_by('-created_at', '-id')
+        .values_list('content', flat=True)
+        .first()
+    )
+    if last_assistant and last_assistant.strip():
+        parts.append(last_assistant.strip())
+
+    return '\n\n'.join(parts).strip()
+
+
+class UserStoryListGenerateView(APIView):
+    """List saved user stories or generate new structured user stories for a conversation."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, conversation_id):
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
+        stories = conversation.user_stories.all()
+        return Response(
+            {
+                'conversation_id': str(conversation.id),
+                'stories': UserStorySerializer(stories, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request, conversation_id):
+        conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
+        serializer = UserStoryGenerateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        requirements_text = (serializer.validated_data.get('requirements') or '').strip()
+        if not requirements_text:
+            requirements_text = _collect_conversation_requirements(conversation)
+
+        if not requirements_text:
+            return Response(
+                {'detail': 'No business requirements provided or found in this conversation.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        existing_stories = list(conversation.user_stories.all())
+        existing_snapshots = [_story_snapshot(story) for story in existing_stories]
+        conversation_context = conversation.requirement_summary or None
+
+        try:
+            generated = generate_user_stories(
+                requirements_text=requirements_text,
+                existing_stories=existing_snapshots,
+                conversation_context=conversation_context,
+            )
+        except AIServiceError as exc:
+            return Response(
+                {'detail': str(exc) or 'AI service failed to generate user stories.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        with transaction.atomic():
+            created_stories = [
+                UserStory.objects.create(conversation=conversation, **story_data)
+                for story_data in generated['stories']
+            ]
+            conversation.save(update_fields=['updated_at'])
+
+        return Response(
+            {
+                'conversation_id': str(conversation.id),
+                'stories': UserStorySerializer(created_stories, many=True).data,
+                'duplicate_or_overlapping_stories': generated['duplicate_or_overlapping_stories'],
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class UserStoryDetailView(generics.RetrieveAPIView):
+    """Retrieve a single saved user story with its full refinement history."""
+
+    serializer_class = UserStorySerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return UserStory.objects.select_related('conversation').filter(
+            conversation_id=self.kwargs['conversation_id'],
+            conversation__user=self.request.user,
+        )
+
+
+class UserStoryRefineView(APIView):
+    """Refine an existing user story based on stakeholder feedback and save version history."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, conversation_id, pk):
+        story = get_object_or_404(
+            UserStory.objects.select_related('conversation'),
+            id=pk,
+            conversation_id=conversation_id,
+            conversation__user=request.user,
+        )
+        serializer = UserStoryRefineSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        feedback = serializer.validated_data['feedback']
+        current_snapshot = _story_snapshot(story)
+        sibling_stories = [
+            _story_snapshot(other)
+            for other in story.conversation.user_stories.exclude(id=story.id)
+        ]
+
+        try:
+            refined = refine_user_story(
+                story_data=current_snapshot,
+                feedback=feedback,
+                other_stories=sibling_stories,
+            )
+        except AIServiceError as exc:
+            return Response(
+                {'detail': str(exc) or 'AI service failed to refine the user story.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        with transaction.atomic():
+            history = list(story.refinement_history or [])
+            history.append({
+                'version': story.version,
+                'feedback': feedback,
+                'refined_at': timezone.now().isoformat(),
+                'previous_story': current_snapshot,
+            })
+
+            story.epic = refined['epic']
+            story.user_story = refined['user_story']
+            story.objective = refined['objective']
+            story.functional_requirements = refined['functional_requirements']
+            story.acceptance_criteria = refined['acceptance_criteria']
+            story.dependencies = refined['dependencies']
+            story.edge_cases = refined['edge_cases']
+            story.negative_scenarios = refined['negative_scenarios']
+            story.validation_requirements = refined['validation_requirements']
+            story.assumptions = refined['assumptions']
+            story.priority = refined['priority']
+            story.duplicate_warnings = refined['duplicate_warnings']
+            story.version += 1
+            story.refinement_history = history
+            story.save()
+            story.conversation.save(update_fields=['updated_at'])
+
+        return Response(UserStorySerializer(story).data, status=status.HTTP_200_OK)
