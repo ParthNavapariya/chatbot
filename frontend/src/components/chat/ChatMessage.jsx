@@ -1,4 +1,5 @@
 import { Bot, HelpCircle, User } from 'lucide-react';
+import AssistantResponse from './AssistantResponse';
 
 function ChatMessage({ message }) {
   const isUser = message.role === 'user';
@@ -23,12 +24,7 @@ function ChatMessage({ message }) {
       </div>
 
       <div className="message-bubble">
-        <p>
-          {message.content}
-          {message.isStreaming && (
-            <span className="streaming-cursor" aria-hidden="true" />
-          )}
-        </p>
+        {isUser ? <p>{message.content}</p> : <AssistantResponse message={message} />}
 
         {showClarifications && (
           <div className="clarification-box">

@@ -17,16 +17,17 @@ function AuthForm({ onAuthenticated }) {
       .catch(() => setHealth({ status: 'error', database: 'unreachable' }));
   }, []);
 
-  async function handleSubmit(event) {
+  async function handleSubmit(event, guest = false) {
     event.preventDefault();
-    const trimmedUser = username.trim();
-    if (!trimmedUser || !password) return;
+    const trimmedUser = guest ? 'guest_' + crypto.randomUUID() : username.trim();
+    const secret = guest ? crypto.randomUUID() : password;
+    if (!trimmedUser || !secret) return;
 
     setError('');
     setIsSubmitting(true);
     try {
-      const action = mode === 'login' ? loginUser : registerUser;
-      const data = await action({ username: trimmedUser, password });
+      const action = !guest && mode === 'login' ? loginUser : registerUser;
+      const data = await action({ username: trimmedUser, password: secret }, guest);
       onAuthenticated(data.user);
     } catch (requestError) {
       setError(requestError.message || 'Authentication failed. Please try again.');
@@ -135,6 +136,10 @@ function AuthForm({ onAuthenticated }) {
               : mode === 'login'
                 ? 'Sign In'
                 : 'Create Account'}
+          </button>
+          <button type="button" className="primary-button" disabled={isSubmitting}
+            onClick={(event) => handleSubmit(event, true)}>
+            Continue as guest
           </button>
         </form>
       </section>

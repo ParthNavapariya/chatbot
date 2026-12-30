@@ -130,6 +130,9 @@ export async function sendMessageStream({
       } else if (event.type === 'delta' && typeof onDelta === 'function') {
         onDelta(event.text || '');
       } else if (event.type === 'done') {
+        if (!event.reply?.id || typeof event.reply.content !== 'string') {
+          throw new Error('Incomplete response received. Please reload the conversation.');
+        }
         finished = true;
         if (typeof onDone === 'function') onDone(event);
       } else if (event.type === 'error') {
