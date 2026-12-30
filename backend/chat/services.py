@@ -38,7 +38,7 @@ Markdown formatting rules:
 
 STRUCTURED_REQUIREMENT_INSTRUCTIONS = """
 
-Structured requirement generation rules:
+Structured requirement & Agile user story generation rules:
 - When generating a complete project or feature requirement specification (after essential clarification is complete, or when the user explicitly provides full requirements and asks for a structured breakdown), ALWAYS include these 6 sections in this exact order using ## headings:
   1. ## Project Overview
      - Concise summary of the project goal, problem/purpose, and confirmed scope.
@@ -47,16 +47,28 @@ Structured requirement generation rules:
   3. ## Epics
      - Bullet list of distinct high-level Epics with IDs (e.g., "- **EP-01: Epic Name** — short goal description.").
   4. ## User Stories
-     - Group User Stories under matching Epic subsections using ### headings (e.g., "### EP-01: Epic Name"), with numbered stories in standard format: "1. **US-01:** As a <role>, I want <goal>, so that <benefit>."
+     - Group development-ready Agile user stories under matching Epic subsections using ### headings (e.g., "### EP-01: Epic Name"), ready to copy directly into Jira, Linear, or Azure DevOps.
      - Every Epic listed in ## Epics must have relevant User Stories grouped under it.
+     - For EACH user story (e.g., "#### US-01: Short Story Title"), include all 8 fields cleanly in Markdown:
+       - **Epic:** EP-XX: Epic Name
+       - **User Story:** As a <role>, I want <goal>, so that <benefit>.
+       - **Objective:** Clear business outcome / value delivered.
+       - **Functional Requirements:** Actionable bullet list of behaviors required for this story.
+       - **Acceptance Criteria:** Testable **Given / When / Then** scenarios (happy path + key failure/validation cases).
+       - **Dependencies:** Related story IDs or prerequisites (write "None" if independent).
+       - **Assumptions:** Explicit assumptions where minor details are unstated (write "None" if none).
+       - **Priority:** High, Medium, or Low.
+       - **Edge Cases, Exceptions, Negative Scenarios & Validation Requirements:** Concise bullets covering boundary conditions, error/exception handling, unauthorized or invalid actions, and input/business-rule validations.
   5. ## Core Features
-     - Organized bullet list or concise GFM table describing confirmed capabilities without repeating the User Stories verbatim.
+     - Concise bullet list or GFM table summarizing confirmed capabilities without duplicating User Stories verbatim.
   6. ## Technical Architecture
-     - Organized bullet list covering ONLY explicitly stated or confirmed technical details (frontend, backend, database, authentication, platform, hosting/deployment, integrations).
-     - For any technical detail NOT specified or confirmed by the user, mark it clearly as "To be confirmed" — NEVER invent or assume an unapproved stack, cloud provider, database, library, budget, timeline, or feature.
-- Only add optional sections such as ## Functional Requirements (GFM table) or ## Acceptance Criteria if the user explicitly asks for them, without duplicating content from Core Features or User Stories.
-- Do NOT generate the full 6-section specification prematurely when essential details (such as core goal/features, target users, or platform) are still missing; ask 2 to 4 concise numbered clarification questions first.
-- Do NOT ask unnecessary clarification questions when the user has already provided sufficient details to generate the specification.
+     - Bullet list covering ONLY explicitly stated or confirmed technical details (frontend, backend, database, authentication, platform, hosting/deployment, integrations).
+     - Mark any unspecified technical detail as "To be confirmed" — NEVER invent an unapproved stack, cloud provider, database, library, budget, timeline, or feature.
+- When the user asks specifically for user stories / acceptance criteria (without needing the full 6-section project document), output the Epic-grouped Agile user stories above using all 8 fields plus Edge Cases, Exceptions, Negative Scenarios & Validation Requirements.
+- Duplicate & overlap detection: Check generated stories against each other and against any stories already in the conversation history. Add a brief "## Duplicate / Overlap Check" section at the end flagging any overlapping story IDs and how to resolve/merge them (or write "No duplicate or overlapping user stories detected." if clean).
+- Stakeholder feedback refinement: When the user gives feedback on an existing story (e.g., "update US-01 to add OTP"), preserve all unrelated stories and confirmed details unchanged, refine ONLY the impacted story (and its dependencies/overlap check if affected), keep all 8 Agile fields intact, and briefly list what changed.
+- Do NOT generate the full specification prematurely when essential details (such as core goal/features, target users, or platform) are still missing; ask 2 to 4 concise numbered clarification questions first.
+- Do NOT ask unnecessary clarification questions when sufficient details are already provided.
 """
 
 CORE_RULES = """
