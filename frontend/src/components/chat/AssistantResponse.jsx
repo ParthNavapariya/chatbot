@@ -3,8 +3,16 @@ import { Check, Copy, Pencil } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
+import MermaidDiagram from './MermaidDiagram';
+
 const plugins = [remarkGfm];
 const components = {
+  pre: ({ children }) => {
+    if (children?.props?.className === 'language-mermaid') {
+      return <MermaidDiagram source={children.props.children} />;
+    }
+    return <pre>{children}</pre>;
+  },
   table: ({ children }) => (
     <div className="response-table" tabIndex={0}>
       <table>{children}</table>

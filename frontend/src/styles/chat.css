@@ -849,3 +849,11 @@
   font: 14px/1.55 monospace;
 }
 .response-editor [role="alert"] { color: #b91c1c; }
+
+.response-diagram {
+  display: block;
+  width: 100%;
+  height: clamp(200px, 45vh, 480px);
+  border: 0;
+  background: white;
+}
